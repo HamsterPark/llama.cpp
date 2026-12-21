@@ -283,39 +283,6 @@ void server_prompt_cache_disk::touch(entry_list::iterator it) {
     entries.splice(entries.end(), entries, it);
 }
 
-// tool calls can put the last user message several tasks back
-static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_checkpoints(const server_prompt & prompt) {
-    std::vector<std::shared_ptr<const common_prompt_checkpoint>> res;
-    if (prompt.checkpoints.empty()) {
-        return res;
-    }
-
-    // not created by a task, e.g. loaded from a file: nothing is known about them
-    const int id_task = prompt.checkpoints.back()->id_task;
-    if (id_task == -1) {
-        return { prompt.checkpoints.begin(), prompt.checkpoints.end() };
-    }
-
-    const common_prompt_checkpoint * ckpt_system = nullptr;
-    const common_prompt_checkpoint * ckpt_user   = nullptr;
-    for (const auto & ckpt : prompt.checkpoints) {
-        if (ckpt->n_tokens <= prompt.n_system) {
-            ckpt_system = ckpt.get();
-        }
-        if (ckpt->n_tokens <= prompt.last_user_pos) {
-            ckpt_user = ckpt.get();
-        }
-    }
-
-    for (const auto & ckpt : prompt.checkpoints) {
-        if (ckpt->id_task == id_task || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user) {
-            res.push_back(ckpt);
-        }
-    }
-
-    return res;
-}
-
 bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     const auto & tokens = state.prompt.tokens;
 
@@ -331,7 +298,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         return false;
     }
 
-    const auto checkpoints = select_checkpoints(state.prompt);
+    // all of them: they are needed to go back by more than one turn after a restart
+    const auto & checkpoints = state.prompt.checkpoints;
     const std::string name = make_name(compat, tokens.get_hash());
 
     std::vector<char> tokens_data;

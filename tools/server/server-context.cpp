@@ -1915,7 +1915,11 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        if (!prompt_cache->has_better(slot.prompt, task.tokens, lora, slot.n_ctx) &&
+                slot.prompt.tokens.get_common_prefix(task.tokens) <= params_base.slot_prompt_similarity*task.tokens.size()) {
+            // nothing to restore, and the slot holds another conversation: do not build on its state
+            slot.prompt_clear();
+        } else if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -2130,6 +2134,11 @@ private:
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
 
+            {
+                const auto & sp = task.params.sampling;
+                SLT_INF(slot, "sampling: temp %.2f, top_k %d, top_p %.3f, min_p %.3f, n_probs %d, grammar %d (lazy %d), rows %d\n",
+                        sp.temp, sp.top_k, sp.top_p, sp.min_p, sp.n_probs, (int) !common_grammar_value(sp.grammar).empty(), (int) sp.grammar_lazy, (int) common_sampler_uses_rows(slot.smpl.get()));
+            }
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
 
@@ -4564,8 +4573,18 @@ private:
                         if (do_checkpoint) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
+                            // the first one costs about one ubatch of time, so a short new part of the prompt goes without it: if the next
+                            // request changes the last 5 to 4 + n_ubatch tokens of this one, the new part is read again from the checkpoint before it
+                            static const int32_t n_ckpt_far = [] {
+                                const char * env = getenv("LLAMA_CKPT_FAR");
+                                return env ? atoi(env) : 0;
+                            }();
+
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                if (offset > 4 && slot.task->n_tokens() - (int32_t) slot.stats.n_prompt_cached < n_ckpt_far) {
+                                    continue;
+                                }
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
@@ -4988,7 +5007,11 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the sampler is only put back if the draft is replayed from its checkpoint
+                const bool may_replay =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                common_sampler_ptr smpl_save(may_replay ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));

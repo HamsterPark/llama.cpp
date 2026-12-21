@@ -2166,6 +2166,25 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
     return true;
 }
 
+static bool fake_depth(llama_context * ctx, int n_depth, int n_batch, int n_threads) {
+    llama_set_n_threads(ctx, n_threads, n_threads);
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    common_batch batch(ctx);
+    for (llama_pos pos = std::max(0, n_depth - 512); pos < n_depth; ) {
+        batch.clear();
+        for (int i = 0; i < n_batch && pos < n_depth; i++, pos++) {
+            batch.add(std::rand() % n_vocab, pos, 0, false);
+        }
+        int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (res != 0) {
+            fprintf(stderr, "%s: failed, res = %d\n", __func__, res);
+            return false;
+        }
+    }
+    llama_synchronize(ctx);
+    return true;
+}
+
 static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
@@ -2448,7 +2467,7 @@ int llama_bench(int argc, char ** argv) {
                         fprintf(stderr, "llama-bench: benchmark %d/%zu: depth run %d/%d\n", params_idx, params_count,
                                 i + 1, params.reps);
                     }
-                    bool res = test_prompt(ctx, t.n_depth, t.n_batch, t.n_threads);
+                    bool res = getenv("BENCH_FAKE_DEPTH") ? fake_depth(ctx, t.n_depth, t.n_batch, t.n_threads) : test_prompt(ctx, t.n_depth, t.n_batch, t.n_threads);
                     if (!res) {
                         fprintf(stderr, "%s: error: failed to run depth\n", __func__);
                         llama_free(ctx);
@@ -2457,9 +2476,11 @@ int llama_bench(int argc, char ** argv) {
                     }
 
                     // store the context state for reuse in later runs
+                    if (getenv("BENCH_FAKE_DEPTH")) { cstate.depth = -1; } else {
                     cstate.depth = t.n_depth;
                     cstate.buf.resize(llama_state_seq_get_size(ctx, 0));
                     llama_state_seq_get_data(ctx, cstate.buf.data(), cstate.buf.size(), 0);
+                    }
                 } else {
                     if (params.progress) {
                         fprintf(stderr, "llama-bench: benchmark %d/%zu: depth run %d/%d (cached)\n", params_idx, params_count,
