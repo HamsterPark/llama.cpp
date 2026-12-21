@@ -2652,6 +2652,21 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+// lab: events after each node
+static bool ggml_cuda_lab_nodes = false;
+static std::vector<cudaEvent_t> ggml_cuda_lab_events;
+static std::vector<std::string> ggml_cuda_lab_names;
+static std::string ggml_cuda_lab_name(const ggml_tensor * t) {
+    std::string k = t->name; k.erase(std::remove_if(k.begin(), k.end(), [](char c) { return c >= '0' && c <= '9'; }), k.end());
+    return std::string(ggml_op_desc(t)) + " " + k.substr(0, 26);
+}
+static void ggml_cuda_lab_mark(cudaStream_t stream, const std::string & name) {
+    const size_t i = ggml_cuda_lab_names.size();
+    if (i == ggml_cuda_lab_events.size()) { cudaEvent_t e; CUDA_CHECK(cudaEventCreate(&e)); ggml_cuda_lab_events.push_back(e); }
+    CUDA_CHECK(cudaEventRecord(ggml_cuda_lab_events[i], stream));
+    ggml_cuda_lab_names.push_back(name);
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -2825,6 +2840,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
                     i += nodes_to_skip;
+                    if (ggml_cuda_lab_nodes) { std::string n = "FUSED"; for (int j = i - nodes_to_skip; j <= i; j++) if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) n += std::string(" ") + ggml_op_name(cgraph->nodes[j]->op); ggml_cuda_lab_mark(cuda_ctx->stream(), n.substr(0, 60) + " | " + ggml_cuda_lab_name(cgraph->nodes[i])); }
                     continue;
                 }
 #ifndef NDEBUG
@@ -2849,6 +2865,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                if (ggml_cuda_lab_nodes) { ggml_cuda_lab_mark(cuda_ctx->stream(), ggml_cuda_lab_name(node)); }
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -2907,7 +2924,33 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+// lab: time of the launches and of the execution of each split
+#include <cuda.h>
+#include <atomic>
+#include <map>
+#include <thread>
+struct ggml_cuda_lab_entry { int64_t n = 0, nodes = 0; double launch = 0, rest = 0; };
+static std::map<std::string, ggml_cuda_lab_entry> ggml_cuda_lab_map;
+static std::atomic<uint32_t> * ggml_cuda_lab_flag = nullptr;
+static CUdeviceptr ggml_cuda_lab_flag_dev = 0;
+static uint32_t ggml_cuda_lab_seq = 0;
+static std::atomic<int64_t> ggml_cuda_lab_deadline { 0 };
+static double ggml_cuda_lab_now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec*1e6 + t.tv_nsec*1e-3; }
+static int ggml_cuda_lab_mode() { const char * e = getenv("GGML_CUDA_LAB"); return e ? atoi(e) : 0; }
+
+extern "C" GGML_BACKEND_API void ggml_cuda_lab_report(const char * title, int steps);
+void ggml_cuda_lab_report(const char * title, int steps) {
+    for (const auto & [k, e] : ggml_cuda_lab_map) {
+        if (k.rfind("node | ", 0) == 0) { fprintf(stdout, "NODE %-18s %7.3f ms per step, %6.1f per step, %7.2f us each | %s\n", title, e.rest/1e3/steps, (double) e.n/steps, e.rest/e.n, k.c_str() + 7); continue; }
+        fprintf(stdout, "LAB %-28s %-44s %6.1f splits, %6.1f nodes each | launch %7.3f ms, then %7.3f ms per step\n", title, k.c_str(), (double) e.n/steps, (double) e.nodes/e.n, e.launch/1e3/steps, e.rest/1e3/steps);
+    }
+    fflush(stdout);
+    ggml_cuda_lab_map.clear();
+}
+
+extern int ggml_cuda_lab_prec;
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    { const char * e = getenv("LAB_GPU_PREC"); ggml_cuda_lab_prec = e ? atoi(e) : 0; }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
@@ -2957,6 +3000,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    if (ggml_cuda_lab_mode() == 3 && !(use_cuda_graph && cuda_graph_update_required)) { use_cuda_graph = false; cuda_graph_update_required = false; }
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -2967,7 +3011,40 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
+    const int lab = use_cuda_graph && cuda_graph_update_required ? 0 : ggml_cuda_lab_mode();
+    double lab_t0 = 0;
+    if (lab) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        if (!ggml_cuda_lab_flag) {
+            void * h = nullptr; CUDA_CHECK(cudaHostAlloc(&h, 4096, cudaHostAllocMapped)); void * d = nullptr; CUDA_CHECK(cudaHostGetDevicePointer(&d, h, 0));
+            ggml_cuda_lab_flag = (std::atomic<uint32_t> *) h; ggml_cuda_lab_flag->store(0); ggml_cuda_lab_flag_dev = (CUdeviceptr) d;
+            std::thread([] { // a split that waits for its own results would hang: release it after 100 ms
+                for (;;) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); const int64_t t = ggml_cuda_lab_deadline.load(); if (t && (int64_t) ggml_cuda_lab_now() > t) { ggml_cuda_lab_flag->store(UINT32_MAX/2); fprintf(stderr, "LAB: released by the watchdog\n"); ggml_cuda_lab_deadline = 0; } }
+            }).detach();
+        }
+        lab_t0 = ggml_cuda_lab_now();
+        if (lab == 2 || lab == 3) { ggml_cuda_lab_deadline = (int64_t) lab_t0 + 100000; GGML_ASSERT(cuStreamWaitValue32(cuda_ctx->stream(), ggml_cuda_lab_flag_dev, ++ggml_cuda_lab_seq, CU_STREAM_WAIT_VALUE_GEQ) == CUDA_SUCCESS); }
+    }
+
+    if (lab == 3) { ggml_cuda_lab_nodes = true; ggml_cuda_lab_names.clear(); ggml_cuda_lab_mark(cuda_ctx->stream(), "start"); }
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    ggml_cuda_lab_nodes = false;
+
+    if (lab) {
+        const double t1 = ggml_cuda_lab_now();
+        if (lab == 2 || lab == 3) { ggml_cuda_lab_deadline = 0; ggml_cuda_lab_flag->store(ggml_cuda_lab_seq); }
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        const double t2 = ggml_cuda_lab_now();
+        std::string k = cgraph->nodes[0]->name; k.erase(std::remove_if(k.begin(), k.end(), [](char c) { return c >= '0' && c <= '9'; }), k.end());
+        ggml_cuda_lab_entry & e = ggml_cuda_lab_map[(use_cuda_graph ? "captured | " : "one by one | ") + k.substr(0, 28)];
+        e.n++; e.nodes += cgraph->n_nodes; e.launch += t1 - lab_t0; e.rest += t2 - t1;
+        if (lab == 3) {
+            for (size_t i = 1; i < ggml_cuda_lab_names.size(); i++) {
+                float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, ggml_cuda_lab_events[i - 1], ggml_cuda_lab_events[i]));
+                ggml_cuda_lab_entry & q = ggml_cuda_lab_map["node | " + ggml_cuda_lab_names[i]]; q.n++; q.nodes++; q.rest += ms*1e3;
+            }
+        }
+    }
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();

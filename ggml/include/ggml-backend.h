@@ -392,6 +392,21 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
+    // [EXPERIMENTAL] run the splits of an allocated graph one by one, in order
+    // copy waits for the inputs of the split, compute returns when a CPU split is done, or when a device split is queued
+    GGML_API bool                 ggml_backend_sched_split_is_cpu       (ggml_backend_sched_t sched, int split_id);
+    GGML_API bool                 ggml_backend_sched_split_is_prefetched(ggml_backend_sched_t sched, int split_id); // the copy step does not use the queue of a device
+    GGML_API void                 ggml_backend_sched_split_copy         (ggml_backend_sched_t sched, int split_id);
+    GGML_API enum ggml_status     ggml_backend_sched_split_compute      (ggml_backend_sched_t sched, int split_id);
+    // like ggml_backend_sched_split_copy, but the uploads from host memory can still be in the queue when it returns: the next split of this scheduler
+    // that runs on the CPU waits for them. The caller synchronizes the devices after the last split
+    GGML_API void                 ggml_backend_sched_split_copy_deferred(ggml_backend_sched_t sched, int split_id);
+    GGML_API struct ggml_cgraph * ggml_backend_sched_get_split_graph(ggml_backend_sched_t sched, int split_id); // lab
+    GGML_API bool                 ggml_backend_sched_split_is_marker    (ggml_backend_sched_t sched, int split_id); // only there to end the previous split, nobody reads its result
+    // deps[i] = the last split of prev that has to be done before split i of sched, because both use a tensor outside of the compute buffers and one of them writes it (-1 = none)
+    // append_only: tensors where sched writes only rows that prev does not use, so that its writes do not wait for the reads of prev (can be NULL)
+    GGML_API void                 ggml_backend_sched_split_deps         (ggml_backend_sched_t sched, ggml_backend_sched_t prev, const struct ggml_tensor * const * append_only, int n_append_only, int * deps);
+
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.

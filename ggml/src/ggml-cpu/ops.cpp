@@ -1600,11 +1600,58 @@ void ggml_compute_forward_mean(
 
 // ggml_compute_forward_argmax
 
+extern "C" int ggml_lab_rows2d; // ggml-cpu.c
+
+// the part of a long row for one thread, the same split as in MUL_MAT with 4-bit weights: the values are still in the cache of the thread
+static inline void lab_row_range(const ggml_compute_params * params, int64_t n, int64_t & i0, int64_t & i1) {
+    i0 = ((params->ith*n)/params->nth + 7)/8*8;
+    i1 = std::min<int64_t>((((params->ith + 1)*n)/params->nth + 7)/8*8, n);
+}
+
+// largest value, the last one of equal values (like ggml_vec_argmax_f32)
+static inline void lab_argmax_part(const float * x, int64_t i0, int64_t i1, float & v, int32_t & idx) {
+    v = -INFINITY; idx = 0; int64_t i = i0;
+#if defined(__AVX512F__)
+    if (i1 - i0 >= 64) {
+        __m512 m = _mm512_set1_ps(-INFINITY);
+        for (; i + 16 <= i1; i += 16) { m = _mm512_max_ps(m, _mm512_loadu_ps(x + i)); }
+        v = _mm512_reduce_max_ps(m);
+    }
+#endif
+    for (; i < i1; ++i) { v = std::max(v, x[i]); }
+    for (i = i1; i > i0; ) {
+#if defined(__AVX512F__)
+        if (i - i0 >= 16) {
+            const __mmask16 k = _mm512_cmpeq_ps_mask(_mm512_loadu_ps(x + i - 16), _mm512_set1_ps(v));
+            if (k) { idx = i - 16 + (31 - __builtin_clz((unsigned) k)); return; }
+            i -= 16; continue;
+        }
+#endif
+        --i; if (x[i] == v) { idx = i; return; }
+    }
+}
+
 static void ggml_compute_forward_argmax_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
+
+    if (ggml_lab_rows2d && params->nth > 1 && src0->ne[0] >= 8192) {
+        struct part { float v; int32_t i; char pad[56]; };
+        part * parts = (part *) GGML_PAD((uintptr_t) params->wdata, 64);
+        const int64_t nr = src0->ne[1];
+        int64_t i0, i1; lab_row_range(params, src0->ne[0], i0, i1);
+        for (int64_t r = 0; r < nr; ++r) { part & p = parts[r*params->nth + params->ith]; lab_argmax_part((const float *) ((const char *) src0->data + r*src0->nb[1]), i0, i1, p.v, p.i); }
+        ggml_barrier(params->threadpool);
+        if (params->ith == 0) {
+            for (int64_t r = 0; r < nr; ++r) {
+                part b = parts[r*params->nth]; for (int k = 1; k < params->nth; ++k) { const part & p = parts[r*params->nth + k]; if (p.v > b.v || (p.v == b.v && p.i > b.i)) { b = p; } }
+                *(int32_t *) ((char *) dst->data + r*dst->nb[0]) = b.i;
+            }
+        }
+        return;
+    }
 
     if (params->ith != 0) {
         return;
@@ -4784,11 +4831,6 @@ static void ggml_compute_forward_out_prod_f32(
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
 
-    if (ith == 0) {
-        ggml_vec_set_f32(ne0*ne1*ne2*ne3, (float *)dst->data, 0);
-    }
-    ggml_barrier(params->threadpool);
-
     // dst[:,:,:,:] = 0
     // for i2,i3:
     //   for i1:
@@ -4796,17 +4838,34 @@ static void ggml_compute_forward_out_prod_f32(
     //       for i0:
     //         dst[i0,i1,i2,i3] += src0[i0,i01,i2,i3] * src1[i1,i01,i2,i3]
 
-    // parallelize by last three dimensions
+    // parallelize by last three dimensions, or by the first one if there are fewer rows than threads
 
     // total rows in dst
     const int64_t nr = ne1*ne2*ne3;
+
+    const bool split_rows = nr >= nth;
 
     // rows per thread
     const int64_t dr = (nr + nth - 1)/nth;
 
     // row range for this thread
-    const int64_t ir0 = dr*ith;
-    const int64_t ir1 = MIN(ir0 + dr, nr);
+    const int64_t ir0 = split_rows ? MIN(dr*ith, nr) : 0;
+    const int64_t ir1 = split_rows ? MIN(ir0 + dr, nr) : nr;
+
+    // elements per thread, whole cache lines
+    const int64_t de = GGML_PAD((ne0 + nth - 1)/nth, 16);
+
+    // element range for this thread
+    const int64_t ie0 = split_rows ? 0   : MIN(de*ith, ne0);
+    const int64_t ie1 = split_rows ? ne0 : MIN(ie0 + de, ne0);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i3 = ir/(ne2*ne1);
+        const int64_t i2 = (ir - i3*ne2*ne1)/ne1;
+        const int64_t i1 = (ir - i3*ne2*ne1 - i2*ne1);
+
+        ggml_vec_set_f32(ie1 - ie0, (float *) ((char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3) + ie0, 0);
+    }
 
     // block-tiling attempt
     const int64_t blck_0 = MAX(GGML_VEC_MAD_UNROLL, 32);
@@ -4842,7 +4901,7 @@ static void ggml_compute_forward_out_prod_f32(
                     float * s1 = (float *) ((char *) src1->data + (i1*nb10 + i11*nb11 + i12*nb12 + i13*nb13));
                     float * d  = (float *) ((char *)  dst->data + (          i1*nb1   + i2*nb2   + i3*nb3));
 
-                    ggml_vec_mad_f32_unroll(ne0, nb01, nb11, d, s0, s1);
+                    ggml_vec_mad_f32_unroll(ie1 - ie0, nb01, nb11, d + ie0, s0 + ie0, s1);
                 }
                 for (int64_t i01 = bne01_unroll; i01 < bne01; ++i01) {
                     const int64_t i11 = i01;
@@ -4851,7 +4910,7 @@ static void ggml_compute_forward_out_prod_f32(
                     float * s1 = (float *) ((char *) src1->data + (i1*nb10 + i11*nb11 + i12*nb12 + i13*nb13));
                     float * d  = (float *) ((char *)  dst->data + (          i1*nb1   + i2*nb2   + i3*nb3));
 
-                    ggml_vec_mad_f32(ne0, d, s0, *s1);
+                    ggml_vec_mad_f32(ie1 - ie0, d + ie0, s0 + ie0, *s1);
                 }
 #else
                 for (int64_t i01 = bi01; i01 < bne01; ++i01) {
@@ -4861,7 +4920,7 @@ static void ggml_compute_forward_out_prod_f32(
                     float * s1 = (float *) ((char *) src1->data + (i1*nb10 + i11*nb11 + i12*nb12 + i13*nb13));
                     float * d  = (float *) ((char *)  dst->data + (          i1*nb1 + i2*nb2 + i3*nb3));
 
-                    ggml_vec_mad_f32(ne0, d, s0, *s1);
+                    ggml_vec_mad_f32(ie1 - ie0, d + ie0, s0 + ie0, *s1);
                 }
 #endif
             }
@@ -8894,6 +8953,43 @@ static void ggml_compute_forward_top_k_f32(
     const int64_t nr = ggml_nrows(src0);
 
     const int top_k = ne0;
+
+    if (ggml_lab_rows2d && nth > 1 && nr == 1 && ne00 >= 8192 && top_k <= 64 && (int64_t) nth*top_k <= ne00) {
+        // every thread keeps the largest values of its part of the row, sorted; thread 0 merges them
+        struct cand { float v; int32_t i; };
+        const size_t stride = GGML_PAD(top_k*sizeof(cand), 64)/sizeof(cand);
+        cand * all = (cand *) GGML_PAD((uintptr_t) params->wdata, 64), * c = all + ith*stride;
+        const float * x = (const float *) src0->data;
+        int64_t i0, i1; lab_row_range(params, ne00, i0, i1);
+        int n = 0; float lim = -INFINITY;
+        const auto put = [&](int64_t i) {
+            const float v = x[i];
+            if (n == top_k && !(v > lim)) { return; }
+            int j = n < top_k ? n++ : top_k - 1;
+            for (; j > 0 && c[j - 1].v < v; --j) { c[j] = c[j - 1]; }
+            c[j] = { v, (int32_t) i };
+            if (n == top_k) { lim = c[top_k - 1].v; }
+        };
+        int64_t i = i0;
+#if defined(__AVX512F__)
+        for (; i + 16 <= i1; i += 16) {
+            if (n < top_k) { for (int q = 0; q < 16; ++q) { put(i + q); } continue; }
+            for (unsigned k = _mm512_cmp_ps_mask(_mm512_loadu_ps(x + i), _mm512_set1_ps(lim), _CMP_GT_OQ); k; k &= k - 1) { put(i + __builtin_ctz(k)); }
+        }
+#endif
+        for (; i < i1; ++i) { put(i); }
+        for (; n < top_k; ++n) { c[n] = { -INFINITY, -1 }; }
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            std::vector<int> at(nth, 0); int32_t * out = (int32_t *) dst->data;
+            for (int q = 0; q < top_k; ++q) {
+                int b = -1; for (int t = 0; t < nth; ++t) { if (at[t] < top_k && all[t*stride + at[t]].i >= 0 && (b < 0 || all[t*stride + at[t]].v > all[b*stride + at[b]].v)) { b = t; } }
+                GGML_ASSERT(b >= 0); out[q] = all[b*stride + at[b]++].i;
+            }
+            if (top_k > 1) { std::swap(out[0], out[1]); } // the order is not important
+        }
+        return;
+    }
 
     int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
 

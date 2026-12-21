@@ -138,6 +138,21 @@ struct block_mxfp4x8 {
 };
 static_assert(sizeof(block_mxfp4x8) == 8 + QK_MXFP4 * 4, "wrong mxfp4x8 block size/padding");
 
+// one block of 32 src1 values for the row kernels: -offset*sum(qs), so that the weights can be used as unsigned values, and the scale as float
+struct block_q8_0_row {
+    int64_t bias;
+    float   d;
+    float   pad;
+    int8_t  qs[32];
+};
+
+// a src1 row and the dst row that receives its product
+struct ggml_repack_row {
+    const block_q8_0_row * src;
+    float                * dst;
+    int                    add; // 1: add to dst
+};
+
 #if defined(__cplusplus)
 extern "C" {
 #endif
@@ -252,6 +267,11 @@ void ggml_gemm_q8_0_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
 void ggml_gemm_q2_K_16x1_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_iq4_nl_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 #endif
+
+// row kernels: nr rows given by pointers x nc columns (multiple of 8); false: not available on this CPU
+bool ggml_repack_rows_supported(enum ggml_type type);
+void ggml_repack_rows_from_float(enum ggml_type type, const float * x, struct block_q8_0_row * y, int64_t n);
+void ggml_repack_rows_mul(enum ggml_type type, int n, const void * vx, const struct ggml_repack_row * rows, int nr, int col0, int nc);
 
 #if defined(__cplusplus)
 } // extern "C"

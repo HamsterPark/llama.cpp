@@ -1,5 +1,9 @@
 #include "binary-ops.h"
 
+#include <algorithm>
+
+extern "C" int ggml_lab_rows2d; // ggml-cpu.c
+
 #if defined(GGML_USE_ACCELERATE)
 #include <Accelerate/Accelerate.h>
 
@@ -58,8 +62,21 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
     GGML_ASSERT( nb0 == sizeof(dst_t));
     GGML_ASSERT(nb00 == sizeof(src0_t));
 
-    const auto [ir0, ir1] = get_thread_range(params, src0);
     const bool is_src1_contiguous_rows = ggml_is_contiguous_rows(src1);
+
+    if (ggml_lab_rows2d && params->nth > 1 && is_src1_contiguous_rows && ne10 == ne00 && ne00 >= 8192 && ggml_nrows(src0) < params->nth) {
+        // a few long rows: split inside the rows, like MUL_MAT with 4-bit weights
+        const int64_t i0 = ((params->ith*ne00)/params->nth + 7)/8*8, i1 = std::min<int64_t>((((params->ith + 1)*ne00)/params->nth + 7)/8*8, ne00);
+        for (int64_t i3 = 0; i3 < ne03; ++i3) for (int64_t i2 = 0; i2 < ne02; ++i2) for (int64_t i1r = 0; i1r < ne01; ++i1r) {
+            if (i0 < i1) {
+                vec_binary_op_contiguous<op>(i1 - i0, (dst_t *) ((char *) dst->data + i3*nb3 + i2*nb2 + i1r*nb1) + i0, (const src0_t *) ((const char *) src0->data + i3*nb03 + i2*nb02 + i1r*nb01) + i0,
+                    (const src1_t *) ((const char *) src1->data + (i3 % ne13)*nb13 + (i2 % ne12)*nb12 + (i1r % ne11)*nb11) + i0);
+            }
+        }
+        return;
+    }
+
+    const auto [ir0, ir1] = get_thread_range(params, src0);
 
 #ifdef GGML_USE_ACCELERATE
     vDSP_fn_t vDSP_op = nullptr;

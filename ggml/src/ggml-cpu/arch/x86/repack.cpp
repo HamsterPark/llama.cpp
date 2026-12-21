@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <vector>
 #include <cassert>
 #include <cstdlib> // for qsort
 #include <cstdio>  // for GGML_ASSERT
@@ -636,6 +637,202 @@ static void gemv_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
     }
 }
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+
+// 8 + 8 column scales, in column order
+template<typename block_tx8>
+static inline __m512 load_col_scales_16(const block_tx8 & b0, const block_tx8 & b1) {
+    if constexpr (std::is_same_v<block_tx8, block_mxfp4x8>) {
+        // 0.5f * 2^(e - 127), exponents that would give a subnormal scale become 0
+        const __m128i e = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *) b0.e), _mm_loadl_epi64((const __m128i *) b1.e));
+        return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_subs_epu8(e, _mm_set1_epi8(1))), 23));
+    } else {
+        const __m256i d = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) b0.d)), _mm_loadu_si128((const __m128i *) b1.d), 1);
+        return _mm512_cvtph_ps(d);
+    }
+}
+
+// NR rows x 16 columns. lut holds the 4-bit values + off (unsigned), so a plain dpbusd computes sum((w + off)*a);
+// the accumulators start at -off*sum(a).
+template<int NR, typename block_tx8>
+static inline void gemm_q4_b32_8x8_q8_0_vnni512_kernel(int nb, const block_tx8 * b0, const block_tx8 * b1, const block_q8_0x4 * a, const int64_t * bias, const float * scale,
+                                                       __m512i lut, float * s, size_t bs, __mmask16 mask) {
+    const __m512i m4b  = _mm512_set1_epi8(0x0F);
+    const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i odd  = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+
+    __m512 acc[NR];
+#pragma GCC unroll 16
+    for (int r = 0; r < NR; r++) {
+        acc[r] = _mm512_setzero_ps();
+    }
+
+    for (int b = 0; b < nb; b++) {
+        // values 0-7 and 16-23 of 8 columns in the low and high nibbles of the first 64 bytes, 8-15 and 24-31 in the second
+        const __m512i r00 = _mm512_loadu_si512(b0[b].qs);
+        const __m512i r01 = _mm512_loadu_si512((const char *) b0[b].qs + 64);
+        const __m512i r10 = _mm512_loadu_si512(b1[b].qs);
+        const __m512i r11 = _mm512_loadu_si512((const char *) b1[b].qs + 64);
+
+        const __m512i w00 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r00, m4b));
+        const __m512i w01 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r01, m4b));
+        const __m512i w02 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r00, 4), m4b));
+        const __m512i w03 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r01, 4), m4b));
+        const __m512i w10 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r10, m4b));
+        const __m512i w11 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r11, m4b));
+        const __m512i w12 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r10, 4), m4b));
+        const __m512i w13 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r11, 4), m4b));
+
+        const __m512 col_scale = load_col_scales_16(b0[b], b1[b]);
+
+#pragma GCC unroll 16
+        for (int r = 0; r < NR; r++) {
+            const int8_t * q  = a[(r / 4)*nb + b].qs + (r % 4)*8;
+            const __m512i  a0 = _mm512_set1_epi64(*(const int64_t *) (q +  0));
+            const __m512i  a1 = _mm512_set1_epi64(*(const int64_t *) (q + 32));
+            const __m512i  a2 = _mm512_set1_epi64(*(const int64_t *) (q + 64));
+            const __m512i  a3 = _mm512_set1_epi64(*(const int64_t *) (q + 96));
+
+            __m512i i0 = _mm512_set1_epi64(bias[b*NR + r]);
+            __m512i i1 = i0;
+            i0 = _mm512_dpbusd_epi32(i0, w00, a0);
+            i1 = _mm512_dpbusd_epi32(i1, w10, a0);
+            i0 = _mm512_dpbusd_epi32(i0, w01, a1);
+            i1 = _mm512_dpbusd_epi32(i1, w11, a1);
+            i0 = _mm512_dpbusd_epi32(i0, w02, a2);
+            i1 = _mm512_dpbusd_epi32(i1, w12, a2);
+            i0 = _mm512_dpbusd_epi32(i0, w03, a3);
+            i1 = _mm512_dpbusd_epi32(i1, w13, a3);
+
+            const __m512i sum = _mm512_add_epi32(_mm512_permutex2var_epi32(i0, even, i1), _mm512_permutex2var_epi32(i0, odd, i1));
+            acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sum), _mm512_mul_ps(col_scale, _mm512_set1_ps(scale[b*NR + r])), acc[r]);
+        }
+    }
+
+#pragma GCC unroll 16
+    for (int r = 0; r < NR; r++) {
+        _mm512_mask_storeu_ps(s + r*bs, mask, acc[r]);
+    }
+}
+
+// NR src1 rows given by pointers x 16 columns
+template<int NR, typename block_tx8>
+static inline void rows_q4_b32_8x8_vnni512_kernel(int nb, const block_tx8 * b0, const block_tx8 * b1, const ggml_repack_row * rows, __m512i lut, int col, __mmask16 mask) {
+    const __m512i m4b  = _mm512_set1_epi8(0x0F);
+    const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i odd  = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+
+    __m512 acc[NR];
+    const block_q8_0_row * src[NR];
+#pragma GCC unroll 16
+    for (int r = 0; r < NR; r++) {
+        acc[r] = _mm512_setzero_ps();
+        src[r] = rows[r].src;
+    }
+
+    for (int b = 0; b < nb; b++) {
+        const __m512i r00 = _mm512_loadu_si512(b0[b].qs);
+        const __m512i r01 = _mm512_loadu_si512((const char *) b0[b].qs + 64);
+        const __m512i r10 = _mm512_loadu_si512(b1[b].qs);
+        const __m512i r11 = _mm512_loadu_si512((const char *) b1[b].qs + 64);
+
+        const __m512i w00 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r00, m4b));
+        const __m512i w01 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r01, m4b));
+        const __m512i w02 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r00, 4), m4b));
+        const __m512i w03 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r01, 4), m4b));
+        const __m512i w10 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r10, m4b));
+        const __m512i w11 = _mm512_shuffle_epi8(lut, _mm512_and_si512(r11, m4b));
+        const __m512i w12 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r10, 4), m4b));
+        const __m512i w13 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r11, 4), m4b));
+
+        const __m512 col_scale = load_col_scales_16(b0[b], b1[b]);
+
+#pragma GCC unroll 16
+        for (int r = 0; r < NR; r++) {
+            const block_q8_0_row & q = src[r][b];
+            const __m512i a0 = _mm512_set1_epi64(*(const int64_t *) (q.qs +  0));
+            const __m512i a1 = _mm512_set1_epi64(*(const int64_t *) (q.qs +  8));
+            const __m512i a2 = _mm512_set1_epi64(*(const int64_t *) (q.qs + 16));
+            const __m512i a3 = _mm512_set1_epi64(*(const int64_t *) (q.qs + 24));
+
+            __m512i i0 = _mm512_set1_epi64(q.bias);
+            __m512i i1 = i0;
+            i0 = _mm512_dpbusd_epi32(i0, w00, a0);
+            i1 = _mm512_dpbusd_epi32(i1, w10, a0);
+            i0 = _mm512_dpbusd_epi32(i0, w01, a1);
+            i1 = _mm512_dpbusd_epi32(i1, w11, a1);
+            i0 = _mm512_dpbusd_epi32(i0, w02, a2);
+            i1 = _mm512_dpbusd_epi32(i1, w12, a2);
+            i0 = _mm512_dpbusd_epi32(i0, w03, a3);
+            i1 = _mm512_dpbusd_epi32(i1, w13, a3);
+
+            const __m512i sum = _mm512_add_epi32(_mm512_permutex2var_epi32(i0, even, i1), _mm512_permutex2var_epi32(i0, odd, i1));
+            acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sum), _mm512_mul_ps(col_scale, _mm512_set1_ps(q.d)), acc[r]);
+        }
+    }
+
+#pragma GCC unroll 16
+    for (int r = 0; r < NR; r++) {
+        _mm512_mask_storeu_ps(rows[r].dst + col, mask, rows[r].add ? _mm512_add_ps(acc[r], _mm512_maskz_loadu_ps(mask, rows[r].dst + col)) : acc[r]);
+    }
+}
+
+template<typename block_tx8>
+static void rows_q4_b32_8x8_vnni512(int nb, const block_tx8 * b, const ggml_repack_row * rows, int nr, int col0, int nc, __m512i lut) {
+    for (int x = 0; x < nc; x += 16) {
+        const bool      half = x + 16 > nc;         // the last 8 columns
+        const __mmask16 mask = half ? 0x00FF : 0xFFFF;
+        const block_tx8 * b0 = b + (x/8)*nb;
+        const block_tx8 * b1 = half ? b0 : b0 + nb;
+        for (int r = 0; r < nr; ) {
+            const int n = nr - r;
+#define ROWS_KERNEL(NR) { rows_q4_b32_8x8_vnni512_kernel<NR>(nb, b0, b1, rows + r, lut, col0 + x, mask); r += NR; }
+            if      (n >= 16) ROWS_KERNEL(16)
+            else if (n >= 12) ROWS_KERNEL(12)
+            else if (n >=  8) ROWS_KERNEL( 8)
+            else if (n >=  6) ROWS_KERNEL( 6)
+            else if (n ==  5) ROWS_KERNEL( 5)
+            else if (n ==  4) ROWS_KERNEL( 4)
+            else if (n ==  3) ROWS_KERNEL( 3)
+            else if (n ==  2) ROWS_KERNEL( 2)
+            else              ROWS_KERNEL( 1)
+#undef ROWS_KERNEL
+        }
+    }
+}
+
+template<int NR, typename block_tx8>
+static void gemm_q4_b32_8x8_q8_0_vnni512_rows(int nb, const block_tx8 * b, const block_q8_0x4 * a, int nc, int off, __m512i lut, float * s, size_t bs) {
+    // per block and row: -off*sum(a) in the low 32 bits, and the row scale
+    thread_local std::vector<int64_t> bias;
+    thread_local std::vector<float>   scale;
+    if (bias.size() < (size_t) nb*16) {
+        bias.resize(nb*16);
+        scale.resize(nb*16);
+    }
+    const __m256i ones = _mm256_set1_epi8(1);
+    for (int i = 0; i < nb; i++) {
+        for (int g = 0; g < NR/4; g++) {
+            const block_q8_0x4 & q = a[g*nb + i];
+            __m256i sum = _mm256_setzero_si256();   // 2 x int32 per row
+            for (int k = 0; k < 4; k++) {
+                sum = _mm256_dpbusd_epi32(sum, ones, _mm256_loadu_si256((const __m256i *) (q.qs + 32*k)));
+            }
+            sum = _mm256_add_epi32(sum, _mm256_srli_epi64(sum, 32));
+            sum = _mm256_mullo_epi32(sum, _mm256_set1_epi64x((uint32_t) -off));
+            _mm256_storeu_si256((__m256i *) &bias[i*NR + g*4], _mm256_and_si256(sum, _mm256_set1_epi64x(0xFFFFFFFF)));
+            _mm_storeu_ps(&scale[i*NR + g*4], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) q.d)));
+        }
+    }
+    for (int x = 0; x < nc; x += 16) {
+        const bool half = x + 16 > nc;              // the last 8 columns
+        const block_tx8 * b0 = b + (x/8)*nb;
+        gemm_q4_b32_8x8_q8_0_vnni512_kernel<NR>(nb, b0, half ? b0 : b0 + nb, a, bias.data(), scale.data(), lut, s + x, bs, half ? 0x00FF : 0xFFFF);
+    }
+}
+
+#endif
+
 // GEMM for 8x blocks of 32 4-bit quants with a single scale factor per block
 template<typename block_tx8>
 static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc, __m256i signextendlut) {
@@ -650,6 +847,24 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
 
     const block_tx8    * b_ptr_start = (const block_tx8    *)vx;
     const block_q8_0x4 * a_ptr_start = (const block_q8_0x4 *)vy;
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    {
+        const int off = std::is_same_v<block_tx8, block_q4_0x8> ? 8 : std::is_same_v<block_tx8, block_iq4_nlx8> ? 127 : 12;
+        const __m512i lut = _mm512_add_epi8(_mm512_broadcast_i32x4(_mm256_castsi256_si128(signextendlut)), _mm512_set1_epi8((char) off));
+        int y = 0;
+        for (; y + 16 <= nr; y += 16) {
+            gemm_q4_b32_8x8_q8_0_vnni512_rows<16>(nb, b_ptr_start, a_ptr_start + (y/4)*nb, nc, off, lut, s + y*bs, bs);
+        }
+        for (; y + 8 <= nr; y += 8) {
+            gemm_q4_b32_8x8_q8_0_vnni512_rows<8>(nb, b_ptr_start, a_ptr_start + (y/4)*nb, nc, off, lut, s + y*bs, bs);
+        }
+        for (; y + 4 <= nr; y += 4) {
+            gemm_q4_b32_8x8_q8_0_vnni512_rows<4>(nb, b_ptr_start, a_ptr_start + (y/4)*nb, nc, off, lut, s + y*bs, bs);
+        }
+        return;
+    }
+#endif
 
     int64_t b_nb = n / 32;
     int64_t y = 0;
@@ -6536,3 +6751,57 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
 #endif
 }
+
+// row kernels for MUL_MAT_ID
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+
+// 4-bit code -> value + offset (unsigned)
+static __m512i rows_lut(ggml_type type, int * off) {
+    static const int8_t iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+    static const int8_t q4_0 [16] = { 0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1 };
+    const int8_t * v = type == GGML_TYPE_MXFP4 ? kvalues_mxfp4 : type == GGML_TYPE_IQ4_NL ? iq4nl : q4_0;
+    *off = type == GGML_TYPE_MXFP4 ? 12 : type == GGML_TYPE_IQ4_NL ? 127 : 8;
+    return _mm512_add_epi8(_mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) v)), _mm512_set1_epi8((char) *off));
+}
+
+bool ggml_repack_rows_supported(enum ggml_type type) {
+    static const bool off = getenv("GGML_NO_ROWS") != nullptr;
+    return !off && (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_0);
+}
+
+void ggml_repack_rows_from_float(enum ggml_type type, const float * x, struct block_q8_0_row * y, int64_t n) {
+    int off; rows_lut(type, &off);
+    const __m256i ones = _mm256_set1_epi8(1);
+    for (int64_t i = 0; i < n/QK8_0; i++) {
+        block_q8_0 q;
+        ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(x + i*QK8_0, &q, QK8_0);
+        const __m256i v = _mm256_loadu_si256((const __m256i *) q.qs);
+        const __m256i t = _mm256_dpbusd_epi32(_mm256_setzero_si256(), ones, v);
+        const __m128i h = _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
+        const __m128i k = _mm_add_epi32(h, _mm_shuffle_epi32(h, 0x4E));
+        const int32_t s = _mm_cvtsi128_si32(_mm_add_epi32(k, _mm_shuffle_epi32(k, 0xB1)));
+        y[i].bias = (int64_t) (uint32_t) (-off*s);
+        y[i].d    = GGML_CPU_FP16_TO_FP32(q.d);
+        y[i].pad  = 0.0f;
+        _mm256_storeu_si256((__m256i *) y[i].qs, v);
+    }
+}
+
+void ggml_repack_rows_mul(enum ggml_type type, int n, const void * vx, const struct ggml_repack_row * rows, int nr, int col0, int nc) {
+    int off; const __m512i lut = rows_lut(type, &off);
+    switch (type) {
+        case GGML_TYPE_MXFP4:  rows_q4_b32_8x8_vnni512(n/QK8_0, (const block_mxfp4x8  *) vx, rows, nr, col0, nc, lut); break;
+        case GGML_TYPE_IQ4_NL: rows_q4_b32_8x8_vnni512(n/QK8_0, (const block_iq4_nlx8 *) vx, rows, nr, col0, nc, lut); break;
+        case GGML_TYPE_Q4_0:   rows_q4_b32_8x8_vnni512(n/QK8_0, (const block_q4_0x8   *) vx, rows, nr, col0, nc, lut); break;
+        default: GGML_ABORT("unsupported type");
+    }
+}
+
+#else
+
+bool ggml_repack_rows_supported(enum ggml_type type) { GGML_UNUSED(type); return false; }
+void ggml_repack_rows_from_float(enum ggml_type type, const float * x, struct block_q8_0_row * y, int64_t n) { GGML_UNUSED(type); GGML_UNUSED(x); GGML_UNUSED(y); GGML_UNUSED(n); GGML_ABORT("not available"); }
+void ggml_repack_rows_mul(enum ggml_type type, int n, const void * vx, const struct ggml_repack_row * rows, int nr, int col0, int nc) { GGML_UNUSED(type); GGML_UNUSED(n); GGML_UNUSED(vx); GGML_UNUSED(rows); GGML_UNUSED(nr); GGML_UNUSED(col0); GGML_UNUSED(nc); GGML_ABORT("not available"); }
+
+#endif

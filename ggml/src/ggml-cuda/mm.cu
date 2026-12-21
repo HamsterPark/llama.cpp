@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
 #include "fusion.cuh"
@@ -431,10 +432,58 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+// lab: the kernels for quantized weights take 8-bit activations. here x is split into what an 8-bit block of 32 values keeps and the rest:
+// one matmul with twice the rows (the weights are read once), then the two halves of the result are added
+int ggml_cuda_lab_prec = 0;
+static thread_local bool lab_planes_inside = false;
+
+static __global__ void lab_planes_split(float * out, const char * x, const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t nb1, const int64_t nb2, const int64_t nb3) {
+    const int64_t i0 = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    const int64_t i1 = blockIdx.y, i2 = blockIdx.z % ne2, i3 = blockIdx.z / ne2;
+    if (i0 >= ne0) { return; } // whole warps: ne0 is a multiple of 32
+    const float v    = ((const float *) (x + i1*nb1 + i2*nb2 + i3*nb3))[i0];
+    const float amax = warp_reduce_max<32>(fabsf(v));
+    const float q    = __half2float(__float2half(amax/127.0f)); // MMVQ keeps the scale as a half
+    const float p    = q == 0.0f ? 0.0f : roundf(v/q)*q;
+    const int64_t m  = (int64_t) blockIdx.z*2*ne1*ne0;
+    out[m + i1*ne0 + i0]         = p;
+    out[m + (ne1 + i1)*ne0 + i0] = v - p;
+}
+
+static __global__ void lab_planes_add(char * dst, const float * y, const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t nb1, const int64_t nb2, const int64_t nb3) {
+    const int64_t i0 = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    const int64_t i1 = blockIdx.y, i2 = blockIdx.z % ne2, i3 = blockIdx.z / ne2;
+    if (i0 >= ne0) { return; }
+    const int64_t m = (int64_t) blockIdx.z*2*ne1*ne0;
+    ((float *) (dst + i1*nb1 + i2*nb2 + i3*nb3))[i0] = y[m + i1*ne0 + i0] + y[m + (ne1 + i1)*ne0 + i0];
+}
+
+static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
+static void lab_mul_mat_planes(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_TENSOR_BINARY_OP_LOCALS
+    GGML_ASSERT(ne10 % 32 == 0 && nb10 == sizeof(float) && nb0 == sizeof(float) && ne1 == ne11);
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<float> x(ctx.pool(), 2*ne10*ne11*ne12*ne13), y(ctx.pool(), 2*ne0*ne1*ne2*ne3);
+    lab_planes_split<<<dim3((ne10 + 255)/256, ne11, ne12*ne13), 256, 0, stream>>>(x.get(), (const char *) src1->data, ne10, ne11, ne12, nb11, nb12, nb13);
+    ggml_tensor a = *src1, b = *dst;
+    const auto two = [](ggml_tensor & t, void * data) { t.data = data; t.ne[1] *= 2; t.nb[1] = t.ne[0]*sizeof(float); t.nb[2] = t.nb[1]*t.ne[1]; t.nb[3] = t.nb[2]*t.ne[2]; t.view_src = nullptr; };
+    two(a, x.get()); two(b, y.get()); a.extra = nullptr; a.op = GGML_OP_NONE; for (auto & q : a.src) { q = nullptr; } b.src[1] = &a;
+    lab_planes_inside = true;
+    ggml_cuda_mul_mat(ctx, src0, &a, &b);
+    lab_planes_inside = false;
+    lab_planes_add<<<dim3((ne0 + 255)/256, ne1, ne2*ne3), 256, 0, stream>>>((char *) dst->data, y.get(), ne0, ne1, ne2, nb1, nb2, nb3);
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if (ggml_cuda_lab_prec && !lab_planes_inside && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        lab_mul_mat_planes(ctx, src0, src1, dst);
+        return false;
+    }
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
