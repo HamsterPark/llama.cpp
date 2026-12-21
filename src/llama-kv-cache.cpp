@@ -1295,6 +1295,12 @@ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
     return res;
 }
 
+void llama_kv_cache::get_k_tensors(std::vector<const ggml_tensor *> & out) const {
+    for (const auto & layer : layers) {
+        out.push_back(layer.k);
+    }
+}
+
 ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 

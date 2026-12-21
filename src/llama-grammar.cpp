@@ -439,6 +439,23 @@ static void print_rule(
 // Regex utilities
 //
 
+// the text that a pattern without any operators matches, empty if it has some
+static std::string llama_grammar_pattern_word(const std::string & pattern) {
+    static const std::string special = ".^$|()*+?[]{}\\";
+
+    std::string word;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        char c = pattern[i];
+        if (c == '\\' && i + 1 < pattern.size() && special.find(pattern[i + 1]) != std::string::npos) {
+            c = pattern[++i];
+        } else if (special.find(c) != std::string::npos) {
+            return "";
+        }
+        word += c;
+    }
+    return word;
+}
+
 size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
     auto find_start_pos = [](const std::smatch & match) {
         // get from the first matched capturing group to the end of the string
@@ -1643,6 +1660,7 @@ struct llama_grammar * llama_grammar_init_impl(
         auto & trigger = vec_trigger_patterns.emplace_back();
         trigger.pattern = trigger_patterns[i];
         trigger.regex = std::regex(trigger.pattern);
+        trigger.word = llama_grammar_pattern_word(trigger.pattern);
     }
 
     auto opaque_tokens = llama_grammar_opaque_tokens(vec_rules);
@@ -1734,12 +1752,16 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
             LLAMA_LOG_DEBUG("Grammar triggered on token %u (`%s`)", token, piece.c_str());
             return;
         } else {
+            const size_t n_searched = grammar.trigger_buffer.size(); // without a match, or the grammar would not wait any more
             auto position = std::make_pair(grammar.trigger_buffer.size(), grammar.trigger_buffer.size() + piece.size());
             grammar.trigger_buffer_positions.push_back(std::make_pair(token, position));
             grammar.trigger_buffer += piece;
 
             for (const auto & trigger_pattern : grammar.trigger_patterns) {
-                auto start = trigger_pattern.find(grammar.trigger_buffer);
+                const auto & word = trigger_pattern.word;
+                auto start = word.empty() ?
+                    trigger_pattern.find(grammar.trigger_buffer) :
+                    grammar.trigger_buffer.find(word, n_searched - std::min(n_searched, word.size() - 1));
                 if (start != std::string::npos) {
                     grammar.awaiting_trigger = false;
 

@@ -1296,6 +1296,10 @@ struct llm_graph_context {
        llm_ffn_gate_type   type_gate,
                      int   il) const;
 
+    // build_moe_ffn calls this between the router and experts in host memory: device work that does not need the experts
+    // and that can run at the same time as they do (e.g. the shared expert)
+    std::function<void()> moe_overlap;
+
     // build MoE FFN without bias tensors
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,

@@ -150,6 +150,10 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    // the tensors that several layers read, where the rows that an ubatch writes are masked for all ubatches before it
+    virtual std::vector<const ggml_tensor *> get_append_only() const { return {}; }
+    virtual void lab_rows(std::vector<std::vector<float>> & rows, int n_last) const { (void) rows; (void) n_last; }
+
     //
     // state write/read
     //

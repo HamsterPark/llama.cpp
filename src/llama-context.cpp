@@ -1,3 +1,4 @@
+#include "ggml-alloc.h"
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -14,6 +15,14 @@
 #include "llama-sampler.h"
 #include "llama.h"
 
+#include <dlfcn.h>
+#include <fstream>
+#include <sstream>
+#include <thread>
+#include <mutex>
+#include <deque>
+#include <functional>
+#include <condition_variable>
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
@@ -22,6 +31,200 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
+static std::vector<const ggml_tensor *> lab_append_only(const llama_memory_i * memory) {
+    const char * env = getenv("LAB_APPEND");
+    return memory && !(env && atoi(env) == 0) ? memory->get_append_only() : std::vector<const ggml_tensor *>();
+}
+
+//
+// llama_ubatch_pipeline
+//
+
+// computes the graphs of consecutive ubatches at the same time: one on the CPU while the next one is on the devices
+// a split runs when the previous split of its graph is done, and when the previous ubatch is done with the memory that both use
+struct llama_ubatch_pipeline {
+    struct job {
+        ggml_backend_sched_t sched;
+
+        std::function<void()> on_done; // after the last split is computed or queued, with mutex_dev locked
+
+        std::vector<int>  deps;
+        std::vector<char> is_cpu;
+
+        int  n_done  = 0;
+        bool running = false;
+
+        bool done() const {
+            return n_done == (int) is_cpu.size();
+        }
+    };
+
+    std::mutex mutex_dev; // the device queues are used by one thread at a time
+
+    llama_ubatch_pipeline() {
+        workers[0] = std::thread([this] { loop(false); });
+        workers[1] = std::thread([this] { loop(true); });
+    }
+
+    ~llama_ubatch_pipeline() {
+        drain();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        for (auto & worker : workers) {
+            worker.join();
+        }
+        if (prof) {
+            for (int i = 0; i < 2; ++i) {
+                fprintf(stderr, "PIPE %s: idle %.1f ms, lock %.1f ms, copy %.1f ms, compute %.1f ms, splits %lld\n", i ? "CPU" : "GPU", t_idle[i]/1e3, t_lock[i]/1e3, t_copy[i]/1e3, t_comp[i]/1e3, (long long) n_split[i]);
+            }
+            fprintf(stderr, "PIPE CPU splits with slow copies %lld, main thread: wait for lane %.1f ms, drain %.1f ms\n", (long long) n_slow, t_wait_lane/1e3, t_drain/1e3);
+        }
+    }
+
+    // the graph of sched follows the one of the last submitted job
+    void submit(ggml_backend_sched_t sched, std::function<void()> on_done, const std::vector<const ggml_tensor *> & append_only) {
+        job cur;
+        cur.sched   = sched;
+        cur.on_done = std::move(on_done);
+        const int n_splits = ggml_backend_sched_get_n_splits(sched);
+        cur.deps.assign(n_splits, -1);
+        for (int i = 0; i < n_splits; ++i) {
+            cur.is_cpu.push_back(ggml_backend_sched_split_is_cpu(sched, i));
+        }
+
+        ggml_backend_sched_t prev = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            GGML_ASSERT(jobs.size() < 2);
+            prev = jobs.empty() ? nullptr : jobs.back().sched;
+        }
+        // the graph of the previous job stays allocated until its scheduler is used again
+        if (prev) {
+            ggml_backend_sched_split_deps(sched, prev, append_only.data(), (int) append_only.size(), cur.deps.data());
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            jobs.push_back(std::move(cur));
+        }
+        cv.notify_all();
+    }
+
+    // until the scheduler is not used by a job
+    void wait(ggml_backend_sched_t sched) {
+        const int64_t t0 = ggml_time_us();
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [&] {
+            return std::none_of(jobs.begin(), jobs.end(), [&](const job & j) { return j.sched == sched; });
+        });
+        t_wait_lane += ggml_time_us() - t0;
+    }
+
+    ggml_status drain() {
+        const int64_t t0 = ggml_time_us();
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [&] { return jobs.empty(); });
+        t_drain += ggml_time_us() - t0;
+        const ggml_status res = status;
+        status = GGML_STATUS_SUCCESS;
+        return res;
+    }
+
+private:
+    std::mutex              mutex;
+    std::condition_variable cv;
+
+    std::deque<job> jobs; // at most two, in the order of the ubatches
+    ggml_status     status = GGML_STATUS_SUCCESS;
+    bool            stop   = false;
+
+    std::thread workers[2]; // devices, CPU
+
+    const bool prof = getenv("LLAMA_PIPE_PROF") != nullptr;
+    int64_t t_idle[2] = {}, t_lock[2] = {}, t_copy[2] = {}, t_comp[2] = {}, n_split[2] = {}, n_slow = 0;
+    int64_t t_wait_lane = 0, t_drain = 0;
+
+    void loop(bool cpu) {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (true) {
+            job * cur = nullptr;
+            for (size_t i = 0; i < jobs.size() && cur == nullptr; ++i) {
+                job & j = jobs[i];
+                if (j.running || j.done() || (bool) j.is_cpu[j.n_done] != cpu) {
+                    continue;
+                }
+                if (i > 0 && jobs[i - 1].n_done <= j.deps[j.n_done]) {
+                    continue;
+                }
+                cur = &j;
+            }
+            if (cur == nullptr) {
+                if (stop) {
+                    return;
+                }
+                const int64_t t0 = ggml_time_us();
+                const bool active = !jobs.empty();
+                cv.wait(lock);
+                if (active) {
+                    t_idle[cpu] += ggml_time_us() - t0;
+                }
+                continue;
+            }
+
+            cur->running = true;
+
+            ggml_backend_sched_t sched = cur->sched;
+            const int split = cur->n_done;
+
+            lock.unlock();
+
+            ggml_status res;
+            const int64_t t0 = ggml_time_us();
+            int64_t t1 = t0, t2;
+            if (cpu) {
+                if (ggml_backend_sched_split_is_prefetched(sched, split)) {
+                    ggml_backend_sched_split_copy(sched, split);
+                } else {
+                    n_slow++;
+                    std::lock_guard<std::mutex> lock_dev(mutex_dev);
+                    t1 = ggml_time_us();
+                    ggml_backend_sched_split_copy(sched, split);
+                }
+                t2 = ggml_time_us();
+                res = ggml_backend_sched_split_compute(sched, split);
+            } else {
+                std::lock_guard<std::mutex> lock_dev(mutex_dev);
+                t1 = ggml_time_us();
+                ggml_backend_sched_split_copy(sched, split);
+                t2 = ggml_time_us();
+                res = ggml_backend_sched_split_compute(sched, split);
+            }
+            if (res == GGML_STATUS_SUCCESS && cur->on_done && split + 1 == (int) cur->is_cpu.size()) {
+                std::lock_guard<std::mutex> lock_dev(mutex_dev);
+                cur->on_done();
+            }
+            const int64_t t3 = ggml_time_us();
+            t_lock[cpu] += t1 - t0; t_copy[cpu] += t2 - t1; t_comp[cpu] += t3 - t2; n_split[cpu]++;
+
+            lock.lock();
+
+            cur->running = false;
+            if (res == GGML_STATUS_SUCCESS) {
+                cur->n_done++;
+            } else {
+                status = res;
+                cur->n_done = (int) cur->is_cpu.size();
+            }
+            while (!jobs.empty() && jobs.front().done()) {
+                jobs.pop_front();
+            }
+            cv.notify_all();
+        }
+    }
+};
 
 //
 // llama_context
@@ -408,7 +611,8 @@ llama_context::llama_context(
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+            // DeepSeek-V4.1 attends to the window and the top-k rows through row lists when there is a single stream
+            cparams.auto_fkvr = cparams.kv_unified || ((hparams.indexer_kpool > 0 || model.arch == LLM_ARCH_DEEPSEEK41) && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -957,6 +1161,12 @@ void llama_context::sched_reserve() {
 
     synchronize();
 
+    lane_small_select(-1);
+    lanes_small.clear();
+    lanes_small_other.clear();
+    pair_graph_id.clear();
+    pair_infos.clear();
+
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
@@ -1096,6 +1306,35 @@ void llama_context::sched_reserve() {
         }
     }
 
+    {
+        static const bool enable = [] { const char * env = getenv("LLAMA_UBATCH_PIPELINE"); return env != nullptr && atoi(env) != 0; }();
+
+        // TODO: copies of weights (op offload, MoE cache) keep state per graph
+        // the graphs of the children are in the compute buffers of the first lane, they do not run during a batch of this context
+        if (enable && !model.no_alloc() && memory && !sched_child && !moe_cache && !cparams.op_offload && !cparams.pipeline_parallel && cparams.ctx_other == nullptr &&
+                !cparams.training && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.n_batch > cparams.n_ubatch) {
+            for (auto & res : lane_other.gf_res_prev) {
+                res = std::make_unique<llm_graph_result>(max_nodes);
+            }
+            lane_other.gf_res_prev_active = nullptr;
+            lane_swap();
+            sched_new({
+                /*.max_nodes  =*/ max_nodes,
+                /*.parallel   =*/ false,
+                /*.op_offload =*/ cparams.op_offload,
+            });
+            const bool ok = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get()) != nullptr;
+            lane_swap();
+            if (ok) {
+                pipeline = std::make_unique<llama_ubatch_pipeline>();
+                LLAMA_LOG_INFO("%s: two ubatches of a batch are computed at the same time\n", __func__);
+            } else {
+                LLAMA_LOG_WARN("%s: no memory for a second compute buffer, the ubatches are computed one by one\n", __func__);
+                lane_other = {};
+            }
+        }
+    }
+
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         ggml_backend_t             backend = backend_ptrs[i];
         ggml_backend_buffer_type_t buft    = backend_buft[i];
@@ -1130,6 +1369,59 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+}
+
+void llama_context::lane_small_select(int idx, bool other) {
+    if (idx == lane_small && (idx < 0 || other == lane_small_is_other)) {
+        return;
+    }
+
+    const auto swap_lane = [this](ubatch_lane & lane) {
+        std::swap(sched,              lane.sched);
+        std::swap(gf_res_prev,        lane.gf_res_prev);
+        std::swap(gf_res_prev_active, lane.gf_res_prev_active);
+    };
+
+    if (lane_small >= 0) {
+        swap_lane(*(lane_small_is_other ? lanes_small_other : lanes_small)[lane_small]);
+        lane_small = -1;
+        if (lane_small_is_other) {
+            lane_swap();
+            lane_small_is_other = false;
+        }
+    }
+    if (idx < 0) {
+        return;
+    }
+    if (other) {
+        lane_swap();
+        lane_small_is_other = true;
+    }
+
+    auto & lanes = other ? lanes_small_other : lanes_small;
+    if (lanes.size() <= (size_t) idx) {
+        lanes.resize(idx + 1);
+    }
+    auto & lane = lanes[idx];
+    if (!lane) {
+        const auto & params = sched_params_cur;
+        lane = std::make_unique<ubatch_lane>();
+        for (auto & res : lane->gf_res_prev) {
+            res = std::make_unique<llm_graph_result>(params.max_nodes);
+        }
+        lane->sched.reset(ggml_backend_sched_new_child(sched.get(),
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+        ggml_backend_sched_set_copy_callback   (lane->sched.get(), sched_copy_experts,  this);
+        ggml_backend_sched_set_realloc_callback(lane->sched.get(), sched_graph_realloc, this);
+    }
+    swap_lane(*lane);
+    lane_small = idx;
+}
+
+void llama_context::lane_swap() {
+    std::swap(sched,              lane_other.sched);
+    std::swap(gf_res_prev,        lane_other.gf_res_prev);
+    std::swap(gf_res_prev_active, lane_other.gf_res_prev_active);
 }
 
 void llama_context::synchronize() {
@@ -1233,6 +1525,15 @@ bool llama_context::memory_update(bool optimize) {
                     LLAMA_LOG_ERROR("%s: failed to prepare memory update\n", __func__);
                     return false;
                 }
+        }
+
+        lane_small_select(-1);
+        for (auto * lanes : { &lanes_small, &lanes_small_other }) {
+            for (auto & lane : *lanes) {
+                if (lane) {
+                    lane->gf_res_prev_active = nullptr;
+                }
+            }
         }
 
         // reset the previous graph results to make sure that they won't be reused
@@ -2030,6 +2331,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    std::unique_lock<std::mutex> lock_dev;
+    if (pipeline_active) {
+        // the previous ubatch of this lane
+        pipeline->wait(sched.get());
+        // the scheduler can use the devices while it allocates the graph
+        lock_dev = std::unique_lock<std::mutex>(pipeline->mutex_dev);
+    }
+
+    if (!pipeline_active) {
+        static const uint32_t n_small = [] { const char * env = getenv("LLAMA_SMALL_GRAPHS"); return env ? (uint32_t) atoi(env) : 8u; }();
+
+        // the MoE cache and pipeline parallelism keep state in the scheduler, the backend samplers keep pointers to the inputs of the last graph that was built
+        const bool small = ubatch.n_tokens <= n_small && !moe_cache && !cparams.pipeline_parallel && !cparams.training && cparams.cb_eval == nullptr && sampling.samplers.empty();
+        lane_small_select(small ? 2*(int) (ubatch.n_tokens - 1) + (ubatch.token == nullptr ? 1 : 0) : -1, small && pair_active && pair_idx == 1);
+        GGML_ASSERT(small || !pair_active);
+    }
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -2045,6 +2363,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
+        pair_graph_id[sched.get()]++;
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
@@ -2087,6 +2406,25 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    if (pipeline_active) {
+        lock_dev.unlock();
+        std::function<void()> on_done;
+        if (has_layer_inputs_host()) {
+            on_done = [this, res, sched = sched.get(), offs = pipeline_n_tokens_prev, n = ubatch.n_tokens] {
+                extract_layer_inputs(res, offs, n, sched);
+            };
+        }
+        pipeline->submit(sched.get(), std::move(on_done), lab_append_only(memory.get()));
+        ret = GGML_STATUS_SUCCESS;
+        return res;
+    }
+
+    if (pair_active) {
+        // computed by graph_compute_pair()
+        ret = GGML_STATUS_SUCCESS;
+        return res;
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -2364,7 +2702,25 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// lab: "NAME=VALUE ..." in the file LAB_ENV_FILE, to compare settings in one running process
+static void lab_env_file() {
+    static const char * file = getenv("LAB_ENV_FILE");
+    if (!file) { return; }
+    static std::string last;
+    std::ifstream f(file); std::stringstream ss; ss << f.rdbuf();
+    if (ss.str() == last) { return; }
+    last = ss.str(); std::string w;
+    while (ss >> w) { const size_t e = w.find('='); if (e != std::string::npos) { setenv(w.substr(0, e).c_str(), w.c_str() + e + 1, 1); } }
+    LLAMA_LOG_WARN("lab settings: %s\n", last.c_str());
+    if (const char * e = getenv("LAB_REPORT"); e && atoi(e)) {
+        if (auto * f = (void (*)(const char *, int)) dlsym(RTLD_DEFAULT, "ggml_cpu_lab_report")) { f("server", 1); }
+        setenv("LAB_REPORT", "0", 1);
+    }
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    lab_env_file();
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2501,8 +2857,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    const uint32_t n_pair = has_embd_row || has_state_row || has_samplers ? 0 : pair_n_ubatch(n_tokens_all);
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_pair > 0 ? n_pair : cparams.n_ubatch, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -2592,40 +2950,65 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
-    do {
-        const auto & ubatch = mctx->get_ubatch();
+    // the results of an ubatch are read right after it, so only the ubatches without results run ahead
+    pipeline_active = pipeline && n_tokens_all > cparams.n_ubatch && n_outputs_all <= cparams.n_seq_max && cparams.cb_eval == nullptr && !has_samplers &&
+        !cparams.embeddings && !cparams.embeddings_nextn && !write_h_nextn && layer_inp_dev == nullptr && inject_src == nullptr && state_src == nullptr;
+    if (pipeline_active) {
+        lane_small_select(-1);
 
-        // count the outputs in this ubatch
-        {
-            int32_t n_outputs_new = 0;
-
-            if (n_outputs_all == n_tokens_all) {
-                n_outputs_new = ubatch.n_tokens;
-            } else {
-                for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
-                    n_outputs_new += (int32_t) (ubatch.output[i] != 0);
-                }
+        // the threads of the CPU backend
+        int n_threads = cparams.n_threads_batch;
+        if (backend_cpu != nullptr) {
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+            auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+            if (set_threadpool_fn) {
+                set_threadpool_fn(backend_cpu, threadpool_batch);
             }
-
-            // needs to happen before the graph is built
-            n_outputs = n_outputs_new;
         }
+        for (const auto & set_n_threads_fn : set_n_threads_fns) {
+            set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+        }
+    }
+    int n_lane_swaps = 0;
 
-        ggml_status status;
+    struct pair_item {
+        const llm_graph_result * res;
+        const llama_ubatch     * ubatch;
+        int32_t                  n_outputs;
+        int                      lane;
+    };
+    std::vector<pair_item> pending;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+    pair_active = n_pair > 0;
+    struct pair_guard { bool & active; ~pair_guard() { active = false; } } pair_reset = { pair_active };
 
-        if (!res) {
+    const auto pipeline_finish = [&]() {
+        if (!pipeline_active) {
+            return GGML_STATUS_SUCCESS;
+        }
+        const ggml_status res = pipeline->drain();
+        pipeline_active = false;
+        return res;
+    };
+
+    int res_failed = 0;
+
+    // removes the positions of the ubatches that were not computed
+    const auto process_failed = [&](const std::vector<const llama_ubatch *> & ubatches, ggml_status status) {
+            pipeline_finish();
+
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
                 pos_min[s] = std::numeric_limits<llama_pos>::max();
             }
 
-            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                const auto & seq_id = ubatch.seq_id[i][0];
+            for (const llama_ubatch * ub : ubatches) {
+                for (uint32_t i = 0; i < ub->n_tokens; ++i) {
+                    const auto & seq_id = ub->seq_id[i][0];
 
-                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                    pos_min[seq_id] = std::min(pos_min[seq_id], ub->pos[i]);
+                }
             }
 
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -2639,13 +3022,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
 
             switch (status) {
-                case GGML_STATUS_ABORTED:      return  2;
-                case GGML_STATUS_ALLOC_FAILED: return -2;
-                case GGML_STATUS_FAILED:       return -3;
+                case GGML_STATUS_ABORTED:      res_failed =  2; break;
+                case GGML_STATUS_ALLOC_FAILED: res_failed = -2; break;
+                case GGML_STATUS_FAILED:       res_failed = -3; break;
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
             }
-        }
+    };
 
+    const auto process_outputs = [&](const llm_graph_result * res, const llama_ubatch & ubatch) {
         // plot the computation graph in dot format (for debugging purposes)
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
@@ -2739,7 +3123,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        // with the pipeline the worker threads queue the copies, see process_ubatch()
+        bool extract_all_idxs = pipeline_active ? has_layer_inputs_host() : extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens, sched.get());
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -2781,7 +3166,112 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
+    };
+
+    // computes the prepared ubatches of a pair and reads their results
+    const auto pair_flush = [&]() {
+        if (pending.empty()) {
+            return true;
+        }
+        ggml_backend_sched_t scheds[2] = { nullptr, nullptr };
+        for (size_t i = 0; i < pending.size(); ++i) {
+            lane_small_select(pending[i].lane, i == 1);
+            scheds[i] = sched.get();
+        }
+        const ggml_status status = graph_compute_pair(scheds[0], scheds[1]);
+        if (status != GGML_STATUS_SUCCESS) {
+            LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+            std::vector<const llama_ubatch *> ubs;
+            for (const auto & it : pending) {
+                ubs.push_back(it.ubatch);
+            }
+            process_failed(ubs, status);
+            return false;
+        }
+        for (size_t i = 0; i < pending.size(); ++i) {
+            lane_small_select(pending[i].lane, i == 1);
+            n_outputs = pending[i].n_outputs;
+            process_outputs(pending[i].res, *pending[i].ubatch);
+        }
+        pending.clear();
+        return true;
+    };
+
+    do {
+        if (pipeline_active && n_tokens_prev > 0) {
+            // the previous ubatch still runs
+            lane_swap();
+            n_lane_swaps++;
+        }
+        pipeline_n_tokens_prev = n_tokens_prev;
+
+        const auto & ubatch = mctx->get_ubatch();
+
+        // count the outputs in this ubatch
+        {
+            int32_t n_outputs_new = 0;
+
+            if (n_outputs_all == n_tokens_all) {
+                n_outputs_new = ubatch.n_tokens;
+            } else {
+                for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
+                    n_outputs_new += (int32_t) (ubatch.output[i] != 0);
+                }
+            }
+
+            // needs to happen before the graph is built
+            n_outputs = n_outputs_new;
+        }
+
+        ggml_status status;
+
+        const llm_graph_result * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (res && pipeline_active && n_outputs > 0) {
+            const ggml_status status_prev = pipeline->drain();
+            if (status_prev != GGML_STATUS_SUCCESS) {
+                status = status_prev;
+                res    = nullptr;
+            }
+        }
+
+        if (!res) {
+            std::vector<const llama_ubatch *> ubs = { &ubatch };
+            for (const auto & it : pending) {
+                ubs.push_back(it.ubatch);
+            }
+            process_failed(ubs, status);
+            return res_failed;
+        }
+
+        if (pair_active) {
+            pending.push_back({ res, &ubatch, n_outputs, lane_small });
+            if (pending.size() == 2 && !pair_flush()) {
+                return res_failed;
+            }
+            pair_idx = (int) pending.size();
+            continue;
+        }
+
+        process_outputs(res, ubatch);
     } while (mctx->next());
+
+    if (!pair_flush()) {
+        return res_failed;
+    }
+    pair_idx = 0;
+    if (n_pair > 0) {
+        lane_small_select(-1); // back to the first scheduler
+    }
+
+    if (pipeline_finish() != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: failed to compute a batch\n", __func__);
+        return -3;
+    }
+    if (n_lane_swaps % 2 == 1) {
+        // the copies of the results to the host are in flight, they do not depend on the scheduler
+        lane_swap();
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -3029,7 +3519,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     return n_outputs_max;
 }
 
-bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+bool llama_context::has_layer_inputs_host() const {
+    const auto & v = cparams.embeddings_layer_inp;
+    return !cparams.embeddings_layer_inp_dev && std::find(v.begin(), v.end(), true) != v.end();
+}
+
+bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens, ggml_backend_sched_t sched) {
     bool extracted = false;
     if (cparams.embeddings_layer_inp_dev) {
         return extracted;
@@ -3056,7 +3551,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
-        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, t);
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
@@ -3368,6 +3863,229 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
     LLAMA_LOG_INFO("%s: graph reallocation: nodes = %d (changed = %d), splits = %d, n_same = %d, n_diff = %d\n",
             __func__, ggml_graph_n_nodes(gf), graph_size_changed, ggml_backend_sched_get_n_splits(sched),
             lctx->n_reallocs_same, lctx->n_reallocs_diff);
+}
+
+uint32_t llama_context::pair_n_ubatch(uint32_t n_tokens_all) const {
+    const char * env = getenv("LLAMA_PAIR"); // lab: the smallest batch that is split, read for every batch
+    const uint32_t n_min = env ? (uint32_t) atoi(env) : 0;
+    const char * env_max = getenv("LLAMA_PAIR_MAX"); // larger batches are faster in one piece: more of their tokens share an expert
+    const uint32_t n_max = env_max ? (uint32_t) atoi(env_max) : 16;
+    static const uint32_t n_small = [] { const char * env = getenv("LLAMA_SMALL_GRAPHS"); return env ? (uint32_t) atoi(env) : 8u; }();
+
+    if (n_min == 0 || !pipeline || n_tokens_all < std::max(2u, n_min) || n_tokens_all > std::min({ 2*n_small, cparams.n_ubatch, n_max }) || cparams.cb_eval != nullptr ||
+            cparams.embeddings || cparams.embeddings_nextn || cparams.embeddings_nextn_dev || layer_inp_dev != nullptr || !cparams.causal_attn) {
+        return 0;
+    }
+    return (n_tokens_all + 1)/2;
+}
+
+// the rows of a run against those of the reference run: prints how many are different, ref = true: keep these rows as the reference
+extern "C" LLAMA_API void llama_lab_rows(llama_context * ctx, int n_last, bool ref);
+void llama_lab_rows(llama_context * ctx, int n_last, bool ref) {
+    static std::vector<std::vector<float>> r0;
+    std::vector<std::vector<float>> r;
+    llama_synchronize(ctx);
+    llama_get_memory(ctx)->lab_rows(r, n_last);
+    if (ref) { r0 = std::move(r); return; }
+    double worst = 0; int n_bad = 0;
+    for (size_t i = 0; i < r.size() && r.size() == r0.size(); ++i) {
+        double e = 0, q = 0;
+        for (size_t j = 0; j < r[i].size(); ++j) { e += (double) (r[i][j] - r0[i][j])*(r[i][j] - r0[i][j]); q += (double) r0[i][j]*r0[i][j]; }
+        const double v = e/(q + 1e-30); worst = std::max(worst, v); n_bad += v > 1e-2;
+    }
+    printf("  compressed rows: %zu compared%s, worst nmse %.1e, above 0.01: %d\n", r.size(), r.size() == r0.size() ? "" : " (OTHER NUMBER OF ROWS)", worst, n_bad);
+}
+
+static struct { int64_t n = 0, t_total = 0, t_queue = 0, t_wait = 0, t_cpu = 0, t_deps = 0, t_end = 0, n_slow = 0; } lab_pair;
+extern "C" LLAMA_API void llama_lab_pair_report(const char * title);
+void llama_lab_pair_report(const char * title) {
+    if (lab_pair.n && title) {
+        const double k = 1e-3/lab_pair.n;
+        printf("PAIR %s: %.2f ms per pair = queue %.2f, wait for the device %.2f, CPU splits %.2f, deps %.2f, final wait %.2f ms | slow copies %.1f\n", title,
+                lab_pair.t_total*k, lab_pair.t_queue*k, lab_pair.t_wait*k, lab_pair.t_cpu*k, lab_pair.t_deps*k, lab_pair.t_end*k, (double) lab_pair.n_slow/lab_pair.n);
+    }
+    lab_pair = {};
+}
+
+// lab: one product of the output weights with the rows of both ubatches, the results are copied to the output tensors of both splits
+ggml_status llama_context::lab_joint_output(ggml_tensor * a, ggml_tensor * b) {
+    const int64_t ne0 = a->src[1]->ne[0], na = a->ne[1], nb = b->ne[1], nv = a->ne[0];
+    const size_t need = ggml_row_size(GGML_TYPE_F32, ne0)*(na + nb) + ggml_row_size(GGML_TYPE_F32, nv)*(na + nb) + 4*4096;
+    if (!lab_out_buf || ggml_backend_buffer_get_size(lab_out_buf.get()) < need) {
+        lab_out_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend_cpu), std::max(need, (size_t) 16 << 20)));
+        if (!lab_out_buf) {
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+    }
+    ggml_init_params ip = { ggml_tensor_overhead()*16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, na + nb);
+    ggml_tensor * y = ggml_mul_mat(ctx, a->src[0], x);
+    ggml_tallocr al = ggml_tallocr_new(lab_out_buf.get());
+    if (ggml_tallocr_alloc(&al, x) != GGML_STATUS_SUCCESS || ggml_tallocr_alloc(&al, y) != GGML_STATUS_SUCCESS) {
+        ggml_free(ctx);
+        return GGML_STATUS_ALLOC_FAILED;
+    }
+    memcpy(x->data, a->src[1]->data, ggml_nbytes(a->src[1]));
+    memcpy((char *) x->data + ggml_nbytes(a->src[1]), b->src[1]->data, ggml_nbytes(b->src[1]));
+    // the destinations are leaves on the data of a and b: a and b themselves would bring their own products into the graph
+    ggml_tensor * da = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nv, na);
+    ggml_tensor * db = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nv, nb);
+    da->data = a->data; da->buffer = a->buffer;
+    db->data = b->data; db->buffer = b->buffer;
+    ggml_tensor * ca = ggml_cpy(ctx, ggml_view_2d(ctx, y, nv, na, y->nb[1], 0), da);
+    ggml_tensor * cb = ggml_cpy(ctx, ggml_view_2d(ctx, y, nv, nb, y->nb[1], na*y->nb[1]), db);
+    ggml_cgraph * g = ggml_new_graph_custom(ctx, 16, false);
+    ggml_build_forward_expand(g, ca);
+    ggml_build_forward_expand(g, cb);
+    const ggml_status st = ggml_backend_graph_compute(backend_cpu, g);
+    ggml_free(ctx);
+    return st;
+}
+
+ggml_status llama_context::graph_compute_pair(ggml_backend_sched_t sched_a, ggml_backend_sched_t sched_b) {
+    const int64_t t_start = ggml_time_us();
+    ggml_threadpool_t tp = threadpool_batch;
+
+    decltype(ggml_threadpool_pause) * pause_fn = nullptr;
+
+    if (backend_cpu != nullptr) {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+        auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+        if (set_threadpool_fn) {
+            set_threadpool_fn(backend_cpu, tp);
+        }
+        pause_fn = (decltype(ggml_threadpool_pause) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_pause");
+    }
+    for (const auto & set_n_threads_fn : set_n_threads_fns) {
+        set_n_threads_fn.second(set_n_threads_fn.first, cparams.n_threads_batch);
+    }
+    copy_experts.reset();
+
+    ggml_backend_sched_t scheds[2] = { sched_a, sched_b };
+    const int n_lanes = sched_b ? 2 : 1;
+
+    // the dependencies are the same until one of the graphs is built again
+    pair_info & info = pair_infos[{ sched_a, sched_b }];
+    const uint64_t id_a = pair_graph_id[sched_a], id_b = sched_b ? pair_graph_id[sched_b] : 0;
+    if (info.kind[0].empty() || info.id[0] != id_a || info.id[1] != id_b) {
+        info.id[0] = id_a;
+        info.id[1] = id_b;
+        for (int i = 0; i < n_lanes; ++i) {
+            const int n = ggml_backend_sched_get_n_splits(scheds[i]);
+            info.deps[i].assign(n, -1);
+            info.kind[i].resize(n);
+            for (int j = 0; j < n; ++j) {
+                info.kind[i][j] = ggml_backend_sched_split_is_marker(scheds[i], j) ? 2 : ggml_backend_sched_split_is_cpu(scheds[i], j) ? 1 : 0;
+            }
+            info.out[i] = -1;
+            for (int j = n - 1; j >= 0; --j) { // lab: the last split, if it is only the output layer on the CPU
+                if (info.kind[i][j] == 2) {
+                    continue;
+                }
+                if (info.kind[i][j] != 1) {
+                    break;
+                }
+                ggml_cgraph * g = ggml_backend_sched_get_split_graph(scheds[i], j);
+                const ggml_tensor * t = ggml_graph_n_nodes(g) == 1 ? ggml_graph_node(g, 0) : nullptr;
+                if (t && t->op == GGML_OP_MUL_MAT && strcmp(t->name, "result_output") == 0 && t->type == GGML_TYPE_F32 && t->src[1]->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(t) && ggml_is_contiguous(t->src[1]) && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_matrix(t->src[0])) {
+                    info.out[i] = j;
+                }
+                break;
+            }
+        }
+        if (n_lanes == 2) {
+            const auto append_only = lab_append_only(memory.get());
+            ggml_backend_sched_split_deps(sched_b, sched_a, append_only.data(), (int) append_only.size(), info.deps[1].data());
+        }
+    }
+    const int64_t t_run = ggml_time_us();
+    lab_pair.t_deps += t_run - t_start;
+
+    int n_done[2] = { 0, 0 };
+    int n_cpu [2] = { 0, 0 }; // CPU splits done
+    const char * env_out = getenv("LAB_PAIR_OUT"); // lab: 0 = each ubatch computes its own output layer
+    const bool joint = n_lanes == 2 && info.out[0] >= 0 && info.out[1] >= 0 && !(env_out && atoi(env_out) == 0);
+    bool out_waiting = false; // the output layer of the first ubatch waits for the second one
+    const auto left  = [&](int i) { return i < n_lanes && n_done[i] < (int) info.kind[i].size(); };
+    const auto ready = [&](int i) { return i == 0 || !left(0) || n_done[0] > info.deps[1][n_done[1]]; };
+
+    static const bool sequential = getenv("LLAMA_PAIR_SEQ") != nullptr; // lab: the same ubatches one after the other
+
+    ggml_status status = GGML_STATUS_SUCCESS;
+    while ((left(0) || left(1)) && status == GGML_STATUS_SUCCESS) {
+        // queue the device splits whose inputs are there
+        const int64_t t0 = ggml_time_us();
+        for (int i = 0; i < n_lanes && status == GGML_STATUS_SUCCESS; ++i) {
+            if (i == 1 && sequential && left(0)) {
+                break;
+            }
+            while (left(i) && info.kind[i][n_done[i]] != 1 && ready(i) && status == GGML_STATUS_SUCCESS) {
+                if (info.kind[i][n_done[i]] == 0) {
+                    ggml_backend_sched_split_copy_deferred(scheds[i], n_done[i]);
+                    status = ggml_backend_sched_split_compute(scheds[i], n_done[i]);
+                }
+                n_done[i]++;
+            }
+        }
+        const int64_t t1 = ggml_time_us();
+        lab_pair.t_queue += t1 - t0;
+
+        // then one CPU split: of the ubatch that is behind, of the first one if both are at the same layer
+        const auto cpu_next = [&](int i) { return left(i) && info.kind[i][n_done[i]] == 1 && ready(i) && !(i == 1 && sequential && left(0)); };
+        const int i = cpu_next(0) && (!cpu_next(1) || n_cpu[0] <= n_cpu[1]) ? 0 : cpu_next(1) ? 1 : -1;
+        if (i < 0 || status != GGML_STATUS_SUCCESS) {
+            GGML_ASSERT(status != GGML_STATUS_SUCCESS || !(left(0) || left(1)));
+            break;
+        }
+        if (!ggml_backend_sched_split_is_prefetched(scheds[i], n_done[i])) {
+            lab_pair.n_slow++;
+        }
+        if (joint && i == 0 && n_done[0] == info.out[0] && n_done[1] <= info.out[1]) {
+            ggml_backend_sched_split_copy_deferred(scheds[0], n_done[0]); // its input is kept until the second ubatch is there
+            out_waiting = true;
+            n_done[0]++;
+            n_cpu [0]++;
+            continue;
+        }
+        ggml_backend_sched_split_copy_deferred(scheds[i], n_done[i]);
+        const int64_t t2 = ggml_time_us();
+        if (joint && i == 1 && n_done[1] == info.out[1] && out_waiting) {
+            ggml_tensor * ta = ggml_graph_node(ggml_backend_sched_get_split_graph(scheds[0], info.out[0]), 0);
+            ggml_tensor * tb = ggml_graph_node(ggml_backend_sched_get_split_graph(scheds[1], info.out[1]), 0);
+            if (ta->src[0] == tb->src[0] && ta->src[1]->ne[0] == tb->src[1]->ne[0] && ta->ne[1] + tb->ne[1] <= 16) {
+                status = lab_joint_output(ta, tb);
+            } else {
+                status = ggml_backend_sched_split_compute(scheds[0], info.out[0]);
+                if (status == GGML_STATUS_SUCCESS) {
+                    status = ggml_backend_sched_split_compute(scheds[1], info.out[1]);
+                }
+            }
+            out_waiting = false;
+            lab_pair.t_wait += t2 - t1;
+            lab_pair.t_cpu  += ggml_time_us() - t2;
+            n_done[1]++;
+            n_cpu [1]++;
+            continue;
+        }
+        status = ggml_backend_sched_split_compute(scheds[i], n_done[i]);
+        lab_pair.t_wait += t2 - t1;
+        lab_pair.t_cpu  += ggml_time_us() - t2;
+        n_done[i]++;
+        n_cpu [i]++;
+    }
+
+    const int64_t t_end = ggml_time_us();
+    ggml_backend_sched_synchronize(sched_a); // the uploads are done, both schedulers use the same backends
+    lab_pair.t_end   += ggml_time_us() - t_end;
+    lab_pair.t_total += ggml_time_us() - t_start;
+    lab_pair.n++;
+
+    if (tp != nullptr && pause_fn != nullptr) {
+        pause_fn(tp);
+    }
+    return status;
 }
 
 ggml_status llama_context::graph_compute(

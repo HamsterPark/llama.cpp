@@ -17,6 +17,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstdlib>
 #include <cassert>
 #include <cmath>
 #include <algorithm>
@@ -2386,6 +2387,18 @@ ggml_tensor * llm_graph_context::build_ffn(
     return cur;
 }
 
+// host memory, or an extra buffer type of the CPU (repacked experts)
+static bool llm_experts_on_cpu(const ggml_tensor * w) {
+    if (w->buffer == nullptr) {
+        return false;
+    }
+    if (ggml_backend_buffer_is_host(w->buffer)) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+    return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2616,6 +2629,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
+    if (moe_overlap) {
+        if (moe_cache == nullptr && llm_experts_on_cpu(down_exps)) {
+            // a node on the CPU ends the split of the router: the inputs of the experts are then results of an earlier split, which the
+            // scheduler copies before the device starts with the overlapping work, and the experts do not wait for that work
+            ggml_tensor * split_end = ggml_cont(ctx0, ggml_view_1d(ctx0, selected_experts, 1, 0));
+            cb(split_end, "ffn_moe_split_end", il);
+            ggml_backend_sched_set_tensor_backend(sched, split_end, backend_cpu);
+            ggml_build_forward_expand(gf, split_end);
+        }
+        moe_overlap();
+    }
+
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
@@ -2807,6 +2832,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
         experts = ggml_mul(ctx0, experts, norm_w);
         cb(experts, "ffn_moe_post_exp_norm", il);
+    }
+
+    // the outputs of the experts are on the CPU: sum them there, so that the device gets one row per token instead of n_expert_used rows
+    if (!weight_before_ffn && moe_cache == nullptr && n_tokens > 0 && n_expert_used > 1 && experts->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32 && llm_experts_on_cpu(down_exps)) {
+        static const bool sum_cpu = [] { const char * env = getenv("LLAMA_MOE_SUM_CPU"); return env == nullptr || atoi(env) != 0; }();
+        if (sum_cpu) {
+            ggml_tensor * moe_out = ggml_out_prod(ctx0, experts, weights); // [n_embd, 1, n_tokens]
+            ggml_backend_sched_set_tensor_backend(sched, moe_out, backend_cpu);
+            ggml_build_forward_expand(gf, moe_out);
+            moe_out = ggml_reshape_2d(ctx0, moe_out, n_embd, n_tokens);
+            cb(moe_out, "ffn_moe_out", il);
+
+            return moe_out;
+        }
     }
 
     if (!weight_before_ffn) {

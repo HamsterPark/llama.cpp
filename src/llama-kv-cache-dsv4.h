@@ -152,10 +152,14 @@ public:
 
     // layer whose compressed-KV storage `il` reads, -1 = no compressed KV
     int32_t get_comp_read_layer(int32_t il) const;
+    uint32_t get_comp_n_spare() const { return comp_n_spare; }
 
     uint32_t get_n_rs_seq() const;
     const std::vector<uint32_t> & get_rs_idx() const;
     void update_rs_for_ubatches(const std::vector<llama_ubatch> & ubatches);
+
+    std::vector<const ggml_tensor *> get_append_only() const override;
+    void lab_rows(std::vector<std::vector<float>> & rows, int n_last) const override;
 
     uint32_t get_n_seq_max() const;
 
@@ -182,6 +186,9 @@ private:
 
     // [n_layer] layer -> layer whose compressed-KV storage it reads (itself, its V4.1 kv source or a mirror), -1 = none
     std::vector<int32_t> comp_read;
+
+    // spare rows of each compressed stream, see llama_kv_cache_dsv4_comp_context::get_n_spare
+    uint32_t comp_n_spare = 0;
 
     bool comp_mirrors_stale = false;
 
@@ -264,12 +271,13 @@ class llama_kv_cache_dsv4_comp_context {
 public:
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
 
-    llama_kv_cache_dsv4_comp_context(llama_kv_cache * kv);
+    llama_kv_cache_dsv4_comp_context(llama_kv_cache * kv, uint32_t n_spare = 0);
 
     llama_kv_cache_dsv4_comp_context(
             llama_kv_cache * kv,
             slot_info_vec_t sinfos,
-            std::vector<llama_ubatch> ubatches);
+            std::vector<llama_ubatch> ubatches,
+            uint32_t n_spare = 0);
 
     bool next();
 
@@ -280,6 +288,9 @@ public:
 
     std::vector<ggml_tensor *> get_k_rot() const;
 
+    // rows at the end of each stream that hold no compressed rows: scratch space of the graph (DeepSeek-V4.1 window keys)
+    uint32_t get_n_spare() const { return n_spare; }
+
 private:
     llama_kv_cache * kv;
 
@@ -288,6 +299,7 @@ private:
     std::vector<llama_ubatch> ubatches;
 
     uint32_t n_kv;
+    uint32_t n_spare;
 };
 
 class llama_kv_cache_dsv4_context : public llama_memory_context_i {

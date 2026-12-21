@@ -262,7 +262,8 @@ private:
 
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
-    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens, ggml_backend_sched_t sched);
+    bool has_layer_inputs_host() const;
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
@@ -481,6 +482,56 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // two consecutive ubatches of a prompt are computed at the same time, each one has its own scheduler and graphs
+    // the members above belong to the current ubatch
+    struct ubatch_lane {
+        ggml_backend_sched_ptr sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result * gf_res_prev_active = nullptr;
+    };
+
+    ubatch_lane lane_other;
+
+    std::unique_ptr<struct llama_ubatch_pipeline> pipeline;
+
+    bool pipeline_active = false;
+
+    size_t pipeline_n_tokens_prev = 0; // position of the current ubatch in the batch
+
+    void lane_swap();
+
+    // the size of a decode step with a draft model changes from step to step: each small ubatch size keeps its own graph, and with it the state that
+    // the backends keep per graph. All of them are allocated in the compute buffers of the first scheduler. Two per size: token and embedding inputs
+    std::vector<std::unique_ptr<ubatch_lane>> lanes_small;
+
+    int lane_small = -1; // the small lane that sched and gf_res_prev belong to now, -1: none
+
+    // the lanes for the second ubatch of a pair are in the compute buffers of lane_other
+    std::vector<std::unique_ptr<ubatch_lane>> lanes_small_other;
+
+    bool lane_small_is_other = false;
+
+    void lane_small_select(int idx, bool other = false);
+
+    // a small batch as two ubatches whose graphs run interleaved: the devices compute one of them while the CPU computes the other
+    bool pair_active = false;
+    int  pair_idx    = 0; // the ubatch that process_ubatch() prepares, 0 or 1
+
+    struct pair_info {
+        uint64_t id[2] = {};
+        std::vector<int>  deps[2];
+        std::vector<char> kind[2]; // 0: device, 1: CPU, 2: marker
+        int out[2] = { -1, -1 };   // lab: the CPU split that holds only the output layer, -1: none
+    };
+    ggml_backend_buffer_ptr lab_out_buf; // lab: the joint output layer of a pair
+    ggml_status lab_joint_output(ggml_tensor * a, ggml_tensor * b);
+    std::map<ggml_backend_sched_t, uint64_t> pair_graph_id; // changes when the graph of the scheduler is built again
+    std::map<std::pair<ggml_backend_sched_t, ggml_backend_sched_t>, pair_info> pair_infos;
+
+    uint32_t pair_n_ubatch(uint32_t n_tokens_all) const; // 0: one ubatch
+
+    ggml_status graph_compute_pair(ggml_backend_sched_t sched_a, ggml_backend_sched_t sched_b);
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

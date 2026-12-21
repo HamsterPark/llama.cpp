@@ -725,6 +725,11 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
                         }
                     }
 
+                    if (d > n_seq_tokens && rollback + d - n_seq_tokens <= n_rs_seq && !getenv("LAB_NO_CHAIN")) {
+                        // before the first token of this ubatch: a snapshot of the ubatches before it
+                        src = (int32_t) ((int64_t) (rollback + d - n_seq_tokens)*state_rows + stream_off + r);
+                    }
+
                     if (n_seq_tokens == 0) {
                         // no-op: copy the snapshot plane onto itself
                         src = (int32_t) (dst_plane + stream_off + r);
@@ -1371,12 +1376,15 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     const bool unified_compressed = false;
 
+    // V4.1: room for the window keys of one layer, so that flash attention finds them in the same tensor as the compressed rows
+    comp_n_spare = is_v41 && !swa_full ? GGML_PAD(kv_raw->get_swa()->get_size(), 256u) : 0;
+
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressed KV cache, size = %u cells\n",
             __func__, dsv4_comp_size(kv_size, ratio_csa));
 
     kv_csa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams_csa, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
+            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u) + comp_n_spare, n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
 
     LLAMA_LOG_INFO("%s: creating DSV4 HCA compressed KV cache, size = %u cells\n",
@@ -1384,7 +1392,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     kv_hca = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams_hca, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u), n_seq_max,
+            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u) + comp_n_spare, n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr);
 
     LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer KV cache, size = %u cells\n",
@@ -1535,7 +1543,7 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
             } else {
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
-                ubatch = balloc.split_equal(n_ubatch, raw_per_seq || comp_per_seq, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(n_ubatch, raw_per_seq || comp_per_seq, n_rs_seq > 0 && n_ubatch > n_rs_seq + 1 ? n_rs_seq + 1 : 0);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -1835,6 +1843,33 @@ uint32_t llama_kv_cache_dsv4::get_n_seq_max() const {
     return n_seq_max;
 }
 
+void llama_kv_cache_dsv4::lab_rows(std::vector<std::vector<float>> & rows, int n_last) const {
+    const int64_t n_past = kv_raw->seq_pos_max(0) + 1;
+    for (int c = 0; c < 2; ++c) {
+        std::vector<const ggml_tensor *> ks;
+        (c ? kv_hca : kv_csa)->get_k_tensors(ks);
+        const int64_t n = n_past/(c ? hca_state : csa_state)->get_ratio();
+        for (const ggml_tensor * k : ks) {
+            for (int64_t r = std::max<int64_t>(0, n - n_last); r < n; ++r) {
+                std::vector<char> raw(k->nb[1]);
+                ggml_backend_tensor_get(k, raw.data(), r*k->nb[1], k->nb[1]);
+                std::vector<float> x(k->ne[0]);
+                if (k->type == GGML_TYPE_F32) { memcpy(x.data(), raw.data(), raw.size()); } else { ggml_get_type_traits(k->type)->to_float(raw.data(), x.data(), k->ne[0]); }
+                rows.push_back(std::move(x));
+            }
+        }
+    }
+}
+
+std::vector<const ggml_tensor *> llama_kv_cache_dsv4::get_append_only() const {
+    // a row belongs to the block of the tokens that complete it: the visible rows of a token end before the blocks of later tokens
+    std::vector<const ggml_tensor *> res;
+    kv_csa->get_k_tensors(res);
+    kv_hca->get_k_tensors(res);
+    kv_lid->get_k_tensors(res);
+    return res;
+}
+
 uint32_t llama_kv_cache_dsv4::get_n_rs_seq() const {
     return n_rs_seq;
 }
@@ -1862,11 +1897,12 @@ void llama_kv_cache_dsv4::update_rs_for_ubatches(const std::vector<llama_ubatch>
             }
         }
 
-        // the ubatch consumes any pending rollback and leaves snapshots for its own tokens only
+        // the ubatch consumes any pending rollback, writes snapshots for its own tokens and moves the older ones
         for (uint32_t seq_id = 0; seq_id < n_seq_max; ++seq_id) {
             if (n_seq_tokens[seq_id] > 0) {
+                const uint32_t n_older = rs_max[seq_id] > rs_idx[seq_id] ? rs_max[seq_id] - rs_idx[seq_id] : 0;
                 rs_idx[seq_id] = 0;
-                rs_max[seq_id] = std::min(n_seq_tokens[seq_id], n_rs_seq);
+                rs_max[seq_id] = std::min(n_seq_tokens[seq_id] + n_older, n_rs_seq);
             }
         }
     }
@@ -2116,7 +2152,7 @@ void llama_kv_cache_dsv4_raw_context::get_cells_in_pos_range(
 // llama_kv_cache_dsv4_comp_context
 //
 
-llama_kv_cache_dsv4_comp_context::llama_kv_cache_dsv4_comp_context(llama_kv_cache * kv) : kv(kv), n_kv(kv->get_size()) {
+llama_kv_cache_dsv4_comp_context::llama_kv_cache_dsv4_comp_context(llama_kv_cache * kv, uint32_t n_spare) : kv(kv), n_kv(kv->get_size()), n_spare(n_spare) {
     const uint32_t n_stream = kv->get_n_stream();
 
     sinfos.resize(1);
@@ -2132,11 +2168,13 @@ llama_kv_cache_dsv4_comp_context::llama_kv_cache_dsv4_comp_context(llama_kv_cach
 llama_kv_cache_dsv4_comp_context::llama_kv_cache_dsv4_comp_context(
         llama_kv_cache * kv,
         slot_info_vec_t sinfos,
-        std::vector<llama_ubatch> ubatches) :
+        std::vector<llama_ubatch> ubatches,
+        uint32_t n_spare) :
     kv(kv),
     sinfos(std::move(sinfos)),
     ubatches(std::move(ubatches)),
-    n_kv(kv->get_size()) {
+    n_kv(kv->get_size()),
+    n_spare(n_spare) {
 }
 
 bool llama_kv_cache_dsv4_comp_context::next() {
@@ -2179,8 +2217,8 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     ctx_csa_mem(kv->get_csa()->init_full()),
     ctx_hca_mem(kv->get_hca()->init_full()),
     ctx_lid_mem(kv->get_lid()->init_full()),
-    ctx_csa(std::make_unique<llama_kv_cache_dsv4_comp_context>(kv->get_csa())),
-    ctx_hca(std::make_unique<llama_kv_cache_dsv4_comp_context>(kv->get_hca())),
+    ctx_csa(std::make_unique<llama_kv_cache_dsv4_comp_context>(kv->get_csa(), kv->get_comp_n_spare())),
+    ctx_hca(std::make_unique<llama_kv_cache_dsv4_comp_context>(kv->get_hca(), kv->get_comp_n_spare())),
     ctx_lid(std::make_unique<llama_kv_cache_dsv4_comp_context>(kv->get_lid())),
     csa_state(kv->get_csa_state()),
     hca_state(kv->get_hca_state()),
@@ -2248,11 +2286,13 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     ctx_csa(std::make_unique<llama_kv_cache_dsv4_comp_context>(
                 kv->get_csa(),
                 dsv4_build_comp_sinfos(this->ubatches, kv->get_csa()->get_n_stream()),
-                this->ubatches)),
+                this->ubatches,
+                kv->get_comp_n_spare())),
     ctx_hca(std::make_unique<llama_kv_cache_dsv4_comp_context>(
                 kv->get_hca(),
                 dsv4_build_comp_sinfos(this->ubatches, kv->get_hca()->get_n_stream()),
-                this->ubatches)),
+                this->ubatches,
+                kv->get_comp_n_spare())),
     ctx_lid(std::make_unique<llama_kv_cache_dsv4_comp_context>(
                 kv->get_lid(),
                 dsv4_build_comp_sinfos(this->ubatches, kv->get_lid()->get_n_stream()),

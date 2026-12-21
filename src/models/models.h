@@ -1582,6 +1582,33 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
         std::map<int32_t, ggml_tensor *> gather_sel_of;
         std::map<int32_t, ggml_tensor *> gather_mask_of;
+
+        // row path (LLAMA_DSV41_ROWS=0 disables), one sequence: flash attention reads the window and the top-k rows in place
+        // through K row lists, and the indexer scores chunks of queries. the masks are built from small inputs, so the
+        // size of the graph does not depend on compressed rows x tokens
+        struct rows_path {
+            bool on = false;
+            struct slot {                          // [0] ratio 2, [1] ratio 1
+                int64_t       chunk    = 0;        // queries per indexer call
+                int64_t       n_common = 0;        // compressed rows that every query sees
+                ggml_tensor * n_vis    = nullptr;  // F32 [1, n_tok]                 visible compressed rows
+                ggml_tensor * tail     = nullptr;  // F16 [n_comp - n_common, n_tok] mask of the rows behind n_common
+                ggml_tensor * work     = nullptr;  // F16 [n_comp, chunk]            indexer mask of the current chunk
+            } slots[2];
+            ggml_tensor * pin      = nullptr;      // I32 [1, n_tok]                 candidate block with the newest row
+            ggml_tensor * win_rows = nullptr;      // I32 [n_win, n_tok]             window cells, -1: padding
+            ggml_tensor * win_mask = nullptr;      // F16 [n_win, n_tok]
+            std::map<int32_t, ggml_tensor *> kv_rows; // per top-k source: [window | sorted top-k] rows and their mask
+            std::map<int32_t, ggml_tensor *> kq_mask;
+
+            // rows of the candidate blocks of each query, their mask and indexer keys: {first query, read layer}
+            struct cand {
+                ggml_tensor * rows = nullptr; // I32 [1, n_cand, n_tok]
+                ggml_tensor * mask = nullptr; // F16 [n_cand, 1, 1, n_tok]
+                ggml_tensor * k    = nullptr; // F16 [n_embd_idx, 1, n_cand, n_tok]
+            };
+            std::map<std::pair<int64_t, int32_t>, cand> cands;
+        } rp;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

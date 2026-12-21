@@ -133,6 +133,7 @@ struct llama_grammar_parser {
 struct llama_grammar_trigger_pattern {
     std::string pattern;
     std::regex  regex;
+    std::string word; // the pattern is only this text (escaped), empty if it is more
 
     size_t find(const std::string & input) const;
 };
