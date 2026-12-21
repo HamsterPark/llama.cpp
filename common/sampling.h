@@ -34,6 +34,9 @@
 
 struct common_sampler;
 
+// tokens are taken from the rows of logits directly, see common_sampler::row_params (our own addition, LLAMA_SAMPLE_ROWS=1)
+bool common_sampler_uses_rows(const struct common_sampler * gsmpl);
+
 // llama_sampler API overloads
 
 // note: can mutate params in some cases

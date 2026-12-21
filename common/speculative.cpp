@@ -10,6 +10,7 @@
 #include "ngram-mod.h"
 #include "sampling.h"
 
+#include <functional>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -1400,6 +1401,616 @@ public:
     }
 };
 
+// proposes text that is already in the context: what follows the longest earlier match of the last characters,
+// or the place where the last long match ended (a copy with small changes). It compares the text and not the tokens, because
+// the same code has other tokens behind a line number. The line numbers of file listings are left out.
+// The probability that a match goes on is measured by its length.
+struct context_copier {
+    static constexpr int32_t LEN_MAX = 256; // bytes, longer matches are not told apart
+    static constexpr int32_t N_CLS   = 8;   // match length in bytes: 1-3, 4-7, 8-15, 16-31, 32-63, 64-127, 128-255, >= 256
+    static constexpr int64_t N_NEAR  = 160; // the copy goes on at most so many bytes before or after the expected place
+    static constexpr int64_t N_LOST  = 600; // the last long match is forgotten after so many bytes
+    static constexpr int32_t N_KEEP  = 24;  // a match of so many bytes is a place to come back to
+
+    bool    on    = false;
+    int32_t n_max = 0;
+
+    std::function<std::string(llama_token)>          piece;    // text of a token, "\0" for a special token
+    std::function<llama_tokens(const std::string &)> tokenize;
+
+    // the context as text
+    std::string  text;
+    llama_tokens toks;                               // the tokens of the text
+    std::vector<std::pair<size_t, size_t>> lines;    // number of tokens and size of the text at the start of a line
+
+    // the proposal and the match behind it
+    llama_tokens         cand;
+    std::vector<int32_t> cand_len;  // bytes of the proposal before token i
+    int64_t next = -1;              // offset of the text after the match
+    int32_t len  = 0;
+    bool    near = false;           // close to the end of the last long match
+
+    int64_t place  = -1; // offset that corresponds to the end of the text if the last long match goes on
+    int64_t n_lost = 0;  // bytes since the end of that match
+
+    // 0: the longest match, 1: near the last long match, 2: the draft model has said the same in the tokens before
+    double n_ok [3][N_CLS];
+    double n_all[3][N_CLS];
+
+    bool    ext    = true; // extend the drafts of the model
+    int32_t n_same = 0;    // first tokens of the proposal that the draft model has said too
+
+    size_t n_steps = 0, n_drafted = 0, n_ext = 0, n_drafted_ext = 0;
+
+    static int32_t cls(int32_t l) {
+        int32_t c = 0;
+        for (l >>= 2; l > 0 && c < N_CLS - 1; l >>= 1) {
+            ++c;
+        }
+        return c;
+    }
+
+    static double prior(int i, int c) {
+        static const double p[3][N_CLS] = {
+            { 0.05, 0.20, 0.40, 0.60, 0.80, 0.90, 0.95, 0.97 },
+            { 0.50, 0.65, 0.80, 0.90, 0.94, 0.96, 0.97, 0.98 },
+            { 0.60, 0.70, 0.80, 0.90, 0.94, 0.96, 0.97, 0.98 },
+        };
+        return p[i][c];
+    }
+
+    void init(int32_t n) {
+        n_max = n;
+        for (int i = 0; i < 3; ++i) {
+            for (int c = 0; c < N_CLS; ++c) {
+                n_all[i][c] = 10.0;
+                n_ok [i][c] = 10.0*prior(i, c);
+            }
+        }
+    }
+
+    // a line like "   12\tcode", "12: code", "12| code" or "12→code": returns the size of the part before the code and sets the number
+    static size_t line_number(const std::string & s, size_t beg, size_t end, int64_t & num) {
+        size_t i = beg;
+        while (i < end && s[i] == ' ') { ++i; }
+        const size_t d = i;
+        num = 0;
+        while (i < end && s[i] >= '0' && s[i] <= '9' && i - d < 8) { num = 10*num + (s[i++] - '0'); }
+        if (i == d || i >= end) {
+            return 0;
+        }
+        if (s[i] == '\t') {
+            return i + 1 - beg;
+        }
+        if (s.compare(i, 3, "\xe2\x86\x92") == 0) {
+            return i + 3 - beg;
+        }
+        if (s[i] == ':' || s[i] == '|') {
+            return i + (i + 1 < end && s[i + 1] == ' ' ? 2 : 1) - beg;
+        }
+        return 0;
+    }
+
+    void set_prompt(const llama_tokens & prompt, llama_token id_last) {
+        const size_t n  = prompt.size() + 1;
+        const auto   at = [&](size_t i) { return i + 1 < n ? prompt[i] : id_last; };
+
+        // keep the lines before the first token that differs
+        size_t same = 0;
+        while (same < n && same < toks.size() && toks[same] == at(same)) {
+            ++same;
+        }
+        while (!lines.empty() && lines.back().first > same) {
+            lines.pop_back();
+        }
+        const size_t i0 = lines.empty() ? 0 : lines.back().first;
+        text.resize(lines.empty() ? 0 : lines.back().second);
+        toks.resize(i0);
+
+        std::string raw;
+        std::vector<std::pair<size_t, size_t>> ends; // number of tokens and size of raw where a line ends at the end of a token
+        for (size_t i = i0; i < n; ++i) {
+            toks.push_back(at(i));
+            raw += piece(at(i));
+            if (!raw.empty() && raw.back() == '\n') {
+                ends.emplace_back(i + 1, raw.size());
+            }
+        }
+
+        size_t  k    = 0;
+        int64_t prev = -2; // number of the line before
+        for (size_t beg = 0; beg < raw.size(); ) {
+            size_t end = raw.find('\n', beg);
+            end = end == std::string::npos ? raw.size() : end + 1;
+
+            int64_t num = 0, num2 = 0;
+            size_t skip = line_number(raw, beg, end, num);
+            if (skip > 0 && num != prev + 1) {
+                // the first line of a listing: the next line has the next number
+                size_t end2 = raw.find('\n', end);
+                end2 = end2 == std::string::npos ? raw.size() : end2 + 1;
+                if (line_number(raw, end, end2, num2) == 0 || num2 != num + 1) {
+                    skip = 0;
+                }
+            }
+            prev = skip > 0 ? num : -2;
+            text.append(raw, beg + skip, end - beg - skip);
+
+            while (k < ends.size() && ends[k].second < end) { ++k; }
+            if (k < ends.size() && ends[k].second == end) {
+                lines.emplace_back(ends[k].first, text.size());
+            }
+            beg = end;
+        }
+    }
+
+    // a new request: another text, so half of what was learned is replaced by the start values
+    void begin() {
+        cand.clear();
+        next = place = -1;
+        len = 0;
+        n_lost = 0;
+        n_same = 0;
+        fresh = true;
+        for (int i = 0; i < 3; ++i) {
+            for (int c = 0; c < N_CLS; ++c) {
+                n_all[i][c] = 0.5*n_all[i][c] + 5.0;
+                n_ok [i][c] = 0.5*n_ok [i][c] + 5.0*prior(i, c);
+            }
+        }
+    }
+
+    bool fresh = true; // the text has to be compared with the whole prompt
+
+    // probability that token i of the proposal is right if all tokens before it are right
+    double prob(int32_t i) const {
+        const int32_t c = cls(std::min(len + cand_len[i], LEN_MAX));
+        return n_ok[near][c]/n_all[near][c];
+    }
+
+    // the same after the draft model has said the first n_same tokens too
+    double prob_same(int32_t i) const {
+        const int32_t c = cls(std::min(len + cand_len[i], LEN_MAX));
+        return n_ok[2][c]/n_all[2][c];
+    }
+
+    // bytes that are equal before a and before b, a < b
+    int32_t length(int64_t a, int64_t b) const {
+        int32_t l = 0;
+        while (l < LEN_MAX && l < a && text[a - 1 - l] == text[b - 1 - l] && text[a - 1 - l] != '\0') {
+            ++l;
+        }
+        return l;
+    }
+
+    void find() {
+        const int64_t E = (int64_t) text.size();
+
+        int64_t j_far = -1, j_near = -1;
+        int32_t l_far = 0,  l_near = 0;
+
+        // positions with the same last 4 bytes, from the end
+        if (E >= 8) {
+            const char * t = text.data();
+            const char a = t[E - 1], b = t[E - 2], c = t[E - 3], d = t[E - 4];
+            constexpr int64_t N = 4096;
+            uint8_t hit[N];
+            int32_t n_cmp = 0;
+            for (int64_t end = E - 1; end > 3 && l_far < LEN_MAX && n_cmp < 50000; end -= N) { // end: exclusive end of the last byte
+                const int64_t beg = std::max<int64_t>(3, end - N);
+                uint8_t any = 0;
+                for (int64_t i = beg; i < end; ++i) {
+                    hit[i - beg] = (t[i] == a) & (t[i - 1] == b) & (t[i - 2] == c) & (t[i - 3] == d);
+                    any |= hit[i - beg];
+                }
+                if (!any) {
+                    continue;
+                }
+                for (int64_t i = end - 1; i >= beg && l_far < LEN_MAX; --i) {
+                    if (hit[i - beg]) {
+                        ++n_cmp;
+                        const int32_t l = length(i + 1, E);
+                        if (l > l_far) {
+                            l_far = l;
+                            j_far = i + 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (place >= 0) {
+            for (int64_t d = 0; d <= N_NEAR; ++d) {
+                for (const int64_t j : { place + d, place - d }) {
+                    if (j > 0 && j < E) {
+                        const int32_t l = length(j, E);
+                        if (l > l_near) {
+                            l_near = l;
+                            j_near = j;
+                        }
+                    }
+                }
+            }
+            if (l_near < 3) { // nothing to compare yet: the expected place itself
+                const int64_t j = std::min(place, E - 1);
+                const int32_t l = length(j, E);
+                j_near = l_near > l && l_near > 1 ? j_near : j;
+                l_near = std::max(1, std::max(l, j_near == j ? 0 : l_near));
+            }
+        }
+
+        const auto p = [&](int i, int32_t l) { return n_ok[i][cls(l)]/n_all[i][cls(l)]; };
+        len  = l_far;
+        next = j_far;
+        near = false;
+        if (j_near >= 0 && (j_near == j_far || l_far < 4 || p(1, l_near) >= p(0, l_far))) {
+            len  = l_near;
+            next = j_near;
+            near = true;
+        }
+    }
+
+    void update(const llama_tokens & prompt, llama_token id_last) {
+        const size_t n = prompt.size() + 1;
+
+        if (fresh || n <= toks.size()) {
+            set_prompt(prompt, id_last);
+            fresh = false;
+            next = place = -1;
+        } else {
+            const size_t n0 = toks.size();
+            const size_t e0 = text.size();
+            for (size_t i = n0; i < n; ++i) {
+                toks.push_back(i + 1 < n ? prompt[i] : id_last);
+                text += piece(toks.back());
+                if (!text.empty() && text.back() == '\n') {
+                    lines.emplace_back(i + 1, text.size());
+                }
+            }
+            const int64_t n_new = (int64_t) (text.size() - e0);
+
+            // what came after the last proposal, also when it was not used
+            bool miss = false;
+            size_t i = 0;
+            for (; i < n - n0 && i < cand.size() && !miss; ++i) {
+                const int32_t c = cls(std::min(len + cand_len[i], LEN_MAX));
+                miss = cand[i] != toks[n0 + i];
+                n_all[near][c] = 0.99*n_all[near][c] + 1.0;
+                n_ok [near][c] = 0.99*n_ok [near][c] + (miss ? 0.0 : 1.0);
+                if (n_same > 0 && (int32_t) i >= n_same) {
+                    n_all[2][c] = 0.99*n_all[2][c] + 1.0;
+                    n_ok [2][c] = 0.99*n_ok [2][c] + (miss ? 0.0 : 1.0);
+                }
+            }
+            // the tokens can differ where the text is the same
+            const bool same = next >= 0 && next + n_new <= (int64_t) text.size() && text.compare(next, n_new, text, e0, n_new) == 0;
+            if (place >= 0) {
+                place  += n_new;
+                n_lost += n_new;
+            }
+            if (same) {
+                next += n_new;
+                len   = std::min<int64_t>(len + n_new, LEN_MAX);
+                if (len >= N_KEEP) {
+                    place  = next;
+                    n_lost = 0;
+                } else if (near) {
+                    place  = next;
+                }
+            } else {
+                if (next >= 0 && len >= N_KEEP) {
+                    place  = next + n_new; // the match ends somewhere in the new text
+                    n_lost = n_new;
+                }
+                next = -1;
+            }
+            if (n_lost > N_LOST) {
+                place = -1;
+            }
+        }
+
+        if (next < 0 || len < 32) {
+            find();
+        }
+
+        n_same = 0;
+        cand.clear();
+        cand_len.clear();
+        if (next >= 0) {
+            const size_t W = 8*n_max;
+            std::string s = text.substr(next, W);
+            const size_t end = s.find('\0');
+            if (end != std::string::npos) {
+                s.resize(end);
+            } else if (s.size() < W && !s.empty()) {
+                const size_t P = s.size(); // a text that repeats itself goes on in the proposal
+                while (s.size() < W) {
+                    s += s[s.size() - P];
+                }
+            }
+            if (!s.empty()) {
+                cand = tokenize(s);
+                if (end == std::string::npos) {
+                    cand.resize(cand.size() > 2 ? cand.size() - 2 : 0); // the cut can be inside a token
+                }
+                if ((int32_t) cand.size() > n_max) {
+                    cand.resize(n_max);
+                }
+                int32_t l = 0;
+                for (const llama_token id : cand) {
+                    cand_len.push_back(l);
+                    l += (int32_t) piece(id).size();
+                }
+            }
+        }
+    }
+
+    void print() const {
+        std::string o = string_format("%zu copies of %.1f tokens, %zu blocks extended to %.1f tokens, hit rate by match length:",
+                n_steps, n_steps ? (double) n_drafted/n_steps : 0.0, n_ext, n_ext ? (double) n_drafted_ext/n_ext : 0.0);
+        for (int i = 0; i < 3; ++i) {
+            for (int c = 0; c < N_CLS; ++c) { o += string_format(" %.2f", n_ok[i][c]/n_all[i][c]); }
+            o += i == 0 ? " | near the last copy:" : i == 1 ? " | same as the block:" : "";
+        }
+        LOG_INF("%s: %s\n", "context_copier", o.c_str());
+    }
+};
+
+// picks the block size of the next draft: the one with the best expected number of tokens per time, 0 = the step is faster without a draft
+// all inputs are measured while generating: the time of the draft decode by block size, the time of the rest of the step by draft length,
+// and how far the recent drafts reached according to the confidence head
+struct dspark_block_picker {
+    // least squares with exponential forgetting
+    struct line {
+        double w = 0.0, x = 0.0, y = 0.0, xx = 0.0, xy = 0.0;
+        double slope = 0.0; // of the last time when x varied
+
+        double at(double xi) const {
+            return std::max(1e-3, (y + slope*(xi*w - x))/w);
+        }
+
+        void add(double xi, double yi) {
+            if (w > 4.0) {
+                yi = std::min(yi, 1.5*at(xi)); // a graph was built, or the machine was busy
+            }
+            const double keep = 0.98;
+            w = keep*w + 1.0; x = keep*x + xi; y = keep*y + yi; xx = keep*xx + xi*xi; xy = keep*xy + xi*yi;
+
+            const double d = w*xx - x*x;
+            if (d > 0.05*w*w) {
+                slope = std::max(0.0, (w*xy - x*y)/d);
+            }
+        }
+    };
+
+    // a copy is used without a block only if its first token is so likely, otherwise the draft model has to agree
+    static constexpr double P_COPY = 0.95;
+
+    bool on = false;
+
+    int32_t n_max = 0;
+
+    line t_draft; // ms by block size
+    line t_rest;  // ms by draft length
+    line t_long;  // the same for drafts that are longer than a block
+
+    // averages over the recent drafts, by position
+    std::vector<double> gain;  // probability that the position is drafted and accepted
+    std::vector<double> reach; // probability that the position is drafted
+    std::vector<size_t> seen;  // step of the last observation
+
+    size_t n_step = 0;
+
+    // accepted tokens against the expectation of the confidence head
+    double n_acc = 0.0;
+    double n_exp = 0.0;
+
+    // tokens and time of the recent steps: a step is worth its tokens minus the tokens that the average step makes in the same time
+    double sum_tok = 0.0;
+    double sum_ms  = 0.0;
+
+    // the same for the steps with copies: a token is cheap there, and that must not make the drafts short in the new text that follows
+    double sum_tok_copy = 0.0;
+    double sum_ms_copy  = 0.0;
+
+    // the last step
+    int64_t   t_start = 0;
+    llama_pos pos0    = -1;
+    int32_t   n_draft = 0;
+    double    t_dft   = 0.0;
+    double    n_expct = 0.0;
+    bool      copied  = false; // not only tokens of the draft model
+
+    bool prev_copied = false; // the same for the step before
+
+    int32_t n_warm = 0; // drafts with a fixed block size, to see the cost of every size
+    int32_t n_skip = 0; // steps since the last full block
+    int32_t n_wait = 8; // full block after so many steps
+
+    std::vector<size_t> hist;
+
+    void init(int32_t n) {
+        n_max = n;
+        gain .assign(n, 0.5);
+        reach.assign(n, 0.5);
+        seen .assign(n, 0);
+        hist .assign(n + 1, 0);
+    }
+
+    void begin() {
+        pos0 = -1;
+    }
+
+    // ms of a step with k drafted tokens, without the time of the draft
+    double t_step(int32_t k) const {
+        return k > n_max && t_long.w > 0.0 ? t_long.at(k) : t_rest.at(k);
+    }
+
+    // tokens per ms
+    double rate_now() const {
+        const double rate = sum_tok/sum_ms;
+        return prev_copied && sum_ms_copy > 0.0 ? std::max(rate, sum_tok_copy/sum_ms_copy) : rate;
+    }
+
+    // few different lengths of long drafts, so that their graphs can be used again
+    static bool is_copy_len(int32_t k) {
+        return k == 2 || k == 4 || k == 7 || k == 11 || k == 15 || k == 22 || k == 30;
+    }
+
+    // size of the block to draft, or with n_copy > 0 the number of tokens to copy from the context
+    int32_t pick(llama_pos pos, int64_t t_now, const context_copier * copy, int32_t n_left, int32_t & n_copy) {
+        n_copy = 0;
+        if (pos0 >= 0 && pos > pos0 && pos <= pos0 + 1 + n_draft) {
+            const double dt = (t_now - t_start)/1000.0 - t_dft;
+            if (dt > 0.0) {
+                if (n_draft > n_max) {
+                    if (t_long.w == 0.0) {
+                        t_long.slope = t_rest.slope;
+                    }
+                    t_long.add(n_draft, dt);
+                } else {
+                    t_rest.add(n_draft, dt);
+                }
+                double & s_tok = copied ? sum_tok_copy : sum_tok;
+                double & s_ms  = copied ? sum_ms_copy  : sum_ms;
+                s_tok = 0.95*s_tok + (pos - pos0);
+                s_ms  = 0.95*s_ms  + t_dft + std::min(dt, 1.5*t_step(n_draft));
+            }
+            if (!copied) {
+                n_acc = 0.95*n_acc + (pos - pos0 - 1);
+                n_exp = 0.95*n_exp + n_expct;
+            }
+        }
+
+        t_start = t_now;
+        pos0    = pos;
+        n_draft = 0;
+        t_dft   = 0.0;
+        n_expct = 0.0;
+
+        prev_copied = copied;
+        copied      = false;
+
+        int32_t res = 0;
+        if (n_warm < 2*n_max) {
+            res = n_max - (2*n_warm) % n_max; // 5 3 1 4 2
+            n_warm++;
+        } else if (sum_ms <= 0.0) {
+            res = n_max; // no complete step so far
+        } else {
+            const double corr = std::min(1.2, (n_acc + 1.0)/(n_exp + 1.0));
+
+            const double rate = rate_now();
+
+            double best = 1.0 - rate*t_rest.at(0.0);
+            double tok  = 1.0;
+            double len  = 0.0;
+            for (int32_t k = 1; k <= n_max; ++k) {
+                tok += corr*gain[k - 1];
+                len += reach[k - 1];
+                const double cur = tok - rate*(t_draft.at(k) + t_rest.at(len));
+                if (cur > best) {
+                    best = cur;
+                    res  = k;
+                }
+            }
+            if (copy && !copy->cand.empty() && copy->prob(0) >= P_COPY) {
+                double p = 1.0;
+                double t = 1.0;
+                for (int32_t k = 1; k <= std::min<int32_t>(n_left, copy->cand.size()); ++k) {
+                    p *= copy->prob(k - 1);
+                    t += p;
+                    if (is_copy_len(k) && t - rate*t_step(k) > best) {
+                        best   = t - rate*t_step(k);
+                        n_copy = k;
+                    }
+                }
+                if (n_copy > 0) {
+                    copied  = true;
+                    n_draft = n_copy;
+                    return 0;
+                }
+            }
+            if (++n_skip >= n_wait) {
+                res    = n_max;
+                n_wait = std::min(2*n_wait, 32);
+            } else if (res > 0) {
+                n_wait = 8;
+            }
+        }
+        if (res == n_max) {
+            n_skip = 0;
+        }
+        hist[res]++;
+        n_step++;
+
+        return res;
+    }
+
+    // the block says the same as the copy in its first n_same tokens: length of the draft with the copy, 0 = keep the block
+    // conf: confidence of the tokens of the block, n_own: number of tokens that are drafted without the copy
+    int32_t extend(const std::vector<float> & conf, int32_t n_own, const context_copier & copy, int32_t n_same, int32_t n_left) const {
+        if (sum_ms <= 0.0 || n_same < 1 || n_same < n_own) {
+            return 0;
+        }
+        const double rate = rate_now();
+
+        double  p    = 1.0;
+        double  t    = 1.0;
+        double  best = -1e9;
+        int32_t res  = 0;
+        for (int32_t k = 0; k <= std::min<int32_t>(n_left, copy.cand.size()); ++k) {
+            if (k > 0) {
+                p *= k <= n_same ? 1.0 - (1.0 - conf[k - 1])*(1.0 - copy.prob(k - 1)) : copy.prob_same(k - 1);
+                t += p;
+            }
+            if ((k == n_own || (k > n_own && is_copy_len(k))) && t - rate*t_step(k) > best) {
+                best = t - rate*t_step(k);
+                res  = k;
+            }
+        }
+        return res > n_own ? res : 0;
+    }
+
+    // probability below which a drafted token (with all tokens before it) is not worth the time to verify it
+    double p_worth() const {
+        return sum_ms > 0.0 ? std::min(0.9, sum_tok/sum_ms*t_rest.slope) : 0.0;
+    }
+
+    // n: size of the block, p_acc: probability that the tokens of the draft up to token k are accepted, ms: time to make it
+    void update(int32_t n, const std::vector<double> & p_acc, double ms) {
+        n_draft = (int32_t) p_acc.size();
+        t_dft   = ms;
+        n_expct = 0.0;
+        t_draft.add((double) n, ms);
+
+        for (size_t k = 0; k < (size_t) n; ++k) {
+            const bool   in = k < p_acc.size();
+            const double p  = in ? p_acc[k] : 0.0;
+            const double a = 1.0 - std::pow(0.92, (double) (n_step - seen[k])); // the older the average, the more the new value counts
+            seen[k] = n_step;
+            gain [k] += a*(p - gain [k]);
+            reach[k] += a*((in ? 1.0 : 0.0) - reach[k]);
+            if (in) {
+                n_expct += p;
+            }
+        }
+    }
+
+    void print() const {
+        if (t_rest.w < 1.0 || t_draft.w < 1.0) {
+            return;
+        }
+        std::string o = "draft ms by block size:";
+        for (int32_t k = 1; k <= n_max; ++k) { o += string_format(" %.1f", t_draft.at(k)); }
+        o += ", rest of the step by draft length:";
+        for (int32_t k = 0; k <= n_max; ++k) { o += string_format(" %.1f", t_rest.at(k)); }
+        if (t_long.w > 0.0) { o += string_format(" (7: %.0f, 15: %.0f, 30: %.0f)", t_long.at(7), t_long.at(15), t_long.at(30)); }
+        o += string_format(", accepted/expected %.2f, steps by block size:", (n_acc + 1.0)/(n_exp + 1.0));
+        for (size_t h : hist) { o += string_format(" %zu", h); }
+        LOG_INF("%s: %s\n", "dspark_block_picker", o.c_str());
+    }
+};
+
 // DSpark: a semi-autoregressive Markov head (+ Confidence head) on the block, anchor-first block layout
 struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
     // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
@@ -1417,6 +2028,11 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<float>        block_state;
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
+
+    dspark_block_picker picker;
+    context_copier      copier;
+
+    bool draw_on = true; // draw the tokens of the block when the caller verifies by rejection
 
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
@@ -1438,9 +2054,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             ctx_embd.resize((size_t) n_seq * ctx_rows * (size_t) n_embd_dec);
             ctx_pos.assign((size_t) n_seq * ctx_rows, -1);
             block_state.reserve((size_t) n_seq * block_size * n_embd_dec);
-            draw_rng.resize(n_seq);
-            draw_seed.assign(n_seq, -1);
         }
+        draw_rng.resize(n_seq);
+        draw_seed.assign(n_seq, -1);
 
         if (this->params.p_min > 0.0f) {
             char buf[16] = {};
@@ -1464,6 +2080,27 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
+
+        {
+            const char * env = getenv("LLAMA_SPEC_AUTO");
+            picker.on = env && atoi(env) != 0 && n_seq == 1 && this->params.p_min > 0.0f && !has_markov_context;
+            picker.init(this->params.n_max);
+
+            copier.init(common_params_speculative::n_max_copy());
+            copier.on = picker.on && copier.n_max > 0;
+            if (copier.on) {
+                this->n_max = std::max(this->n_max, copier.n_max);
+
+                const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(this->params.ctx_tgt));
+                copier.piece = [vocab](llama_token id) {
+                    return llama_vocab_is_control(vocab, id) ? std::string(1, '\0') : common_token_to_piece(vocab, id, true);
+                };
+                copier.tokenize = [vocab](const std::string & s) {
+                    return common_tokenize(vocab, s, false, false);
+                };
+                LOG_INF("%s: - copies from the context up to %d tokens\n", __func__, copier.n_max);
+            }
+        }
     }
 
 protected:
@@ -1498,16 +2135,59 @@ protected:
 
 public:
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
-        // the markov context draws: reseed per request rather than per round, or two identical requests differ
-        if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+        // draws: reseed per request rather than per round, or two identical requests differ
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             draw_seed[seq_id] = -1;
         }
 
+        picker.begin();
+        if (getenv("LLAMA_SPEC_AUTO_LOG")) {
+            picker.print();
+            if (copier.on) {
+                copier.print();
+            }
+        }
+        copier.begin();
+        if (const char * file = getenv("LLAMA_SPEC_AUTO_FILE")) {
+            static const int32_t n_max_start = params.n_max;
+            static const float   p_min_start = params.p_min;
+            char buf[32] = {};
+            FILE * f = fopen(file, "r");
+            if (f) {
+                (void) !fread(buf, 1, sizeof(buf) - 1, f);
+                fclose(f);
+            }
+            params.n_max = n_max_start;
+            params.p_min = p_min_start;
+            int   n = 0;
+            float q = 0.0f;
+            if (sscanf(buf, "%d:%f", &n, &q) == 2) {
+                params.n_max = std::min(n, n_max_start);
+                params.p_min = q;
+                picker.on = false;
+            } else {
+                picker.on = buf[0] >= '1' && buf[0] <= '3';
+            }
+        }
+
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+
+        if (const char * file = getenv("LLAMA_SPEC_AUTO_FILE")) {
+            FILE * f = fopen(file, "r");
+            const int c = f ? fgetc(f) : 0;
+            copier.on  = (c == '2' || c == '3') && copier.n_max > 0;
+            copier.ext = c == '3';
+            draw_on    = f && fgetc(f) == 'd';
+            if (f) {
+                fclose(f);
+            }
+        }
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        const int64_t t_start = ggml_time_us();
 
         batch.clear();
 
@@ -1533,7 +2213,8 @@ public:
 
             // the graph draws the block at the target's temperature, the verifier then does rejection sampling with q
             sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f && std::isfinite(dp.temp);
-            if (sampled[seq_id] && draw_seed[seq_id] != dp.seed) {
+            const bool draw = !has_markov_context && draw_on && params.probabilistic && dp.result_q && dp.temp > 0.0f && std::isfinite(dp.temp);
+            if ((sampled[seq_id] || draw) && draw_seed[seq_id] != dp.seed) {
                 draw_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
                 draw_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
@@ -1543,7 +2224,19 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            int32_t n_copy = 0;
+            if (copier.on) {
+                copier.update(*dp.prompt, dp.id_last);
+            }
+            const int32_t n_draft = picker.on ? picker.pick(dp.pos0, t_start, copier.on ? &copier : nullptr, dp.n_max > 0 ? dp.n_max : INT32_MAX, n_copy) : params.n_max;
+            if (n_copy > 0) {
+                dp.result->assign(copier.cand.begin(), copier.cand.begin() + n_copy);
+                copier.n_steps++;
+                copier.n_drafted += n_copy;
+            }
+            if (n_draft == 0) {
+                continue;
+            }
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -1636,34 +2329,121 @@ public:
                 continue;
             }
 
-            // DSpark: read from the first draft slot, truncate below the confidence threshold
-            const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
-            for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
-                const int32_t idx = beg + i;
+            // DSpark: one row per token from the first draft slot on, conditioned on the likeliest tokens of the rows before it
+            const float * conf_rows = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
 
-                if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+            // probability that a token drawn from q is accepted (the likeliest one is less often right: p of it)
+            std::vector<float> conf;
+            for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                const float c = conf_rows ? conf_rows[(size_t) (beg + i) * n_embd_dec] : 1.0f;
+                conf.push_back(std::isfinite(c) ? c : 0.0f); // the averages of the picker would keep a NaN
+            }
+            const int32_t n_rows = (int32_t) conf.size();
+
+            // the candidates of row i, the likeliest one first
+            std::vector<std::vector<llama_token_data>> cands;
+            const auto row = [&](int32_t i) -> const std::vector<llama_token_data> & {
+                while ((int32_t) cands.size() <= i) {
+                    common_sampler_sample(smpl, ctx_dft, beg + i_draft_beg + (int32_t) cands.size(), true);
+
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                        LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    }
+
+                    cands.emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                    common_sampler_accept(smpl, cands.back()[0].id, true);
+                }
+                return cands[i];
+            };
+
+            const bool   pick    = picker.on && conf_rows;
+            const double p_worth = pick ? picker.p_worth() : 0.0;
+
+            // the tokens up to the first one that is not worth its time, or below the confidence threshold
+            int32_t n_own = 0;
+            std::vector<double> p_acc; // probability that the tokens up to this one are accepted
+            for (double p = 1.0; n_own < n_rows; ++n_own) {
+                p *= conf[n_own];
+                if (pick ? p < p_worth : conf_rows && conf[n_own] < params.p_min) {
                     break;
                 }
-
-                common_sampler_sample(smpl, ctx_dft, idx, true);
-
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
-
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                    LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
-                }
-
-                const llama_token id = cur_p->data[0].id;
-
-                common_sampler_accept(smpl, id, true);
-
-                result.push_back(id);
+                p_acc.push_back(p);
             }
 
-            if (result.size() < (size_t) params.n_min) {
+            // the text is already in the context and the draft model agrees: go on with the copy
+            // note: this must not depend on the draws below, or they no longer follow q
+            int32_t n_ext = 0;
+            if (pick && copier.on && copier.ext && sample_from_anchor && !copier.cand.empty()) {
+                int32_t n_same = 0;
+                while (n_same < std::min<int32_t>(n_rows, copier.cand.size()) && row(n_same)[0].id == copier.cand[n_same]) {
+                    ++n_same;
+                }
+                copier.n_same = n_same;
+
+                n_ext = picker.extend(conf, n_own, copier, n_same, dp.n_max > 0 ? dp.n_max : INT32_MAX);
+            }
+
+            const bool draw = draw_on && params.probabilistic && dp.result_q && dp.temp > 0.0f && std::isfinite(dp.temp);
+
+            // too short: decided before the draws, afterwards it would depend on their values
+            if (draw && n_own < params.n_min) {
+                n_own = 0;
+                p_acc.clear();
+            }
+
+            if (n_ext > 0) {
+                result.assign(copier.cand.begin(), copier.cand.begin() + n_ext);
+                copier.n_ext++;
+                copier.n_drafted_ext += n_ext;
+            } else if (draw) {
+                // q: the candidates at the temperature of the target. The next row only fits to the likeliest token, so the draft ends behind any other one
+                for (int32_t i = 0; i < n_own; ++i) {
+                    auto & q = dp.result_q->emplace_back(row(i));
+
+                    const float l_max = q[0].logit;
+                    float sum = 0.0f;
+                    for (auto & t : q) {
+                        t.p  = std::exp((t.logit - l_max)/dp.temp);
+                        sum += t.p;
+                    }
+                    float u = (float) (std::uniform_real_distribution<double>(0.0, 1.0)(draw_rng[seq_id])*sum);
+                    size_t k = 0;
+                    while (k + 1 < q.size() && u >= q[k].p) {
+                        u -= q[k++].p;
+                    }
+                    for (auto & t : q) {
+                        t.p /= sum;
+                    }
+
+                    result.push_back(q[k].id);
+                    if (k > 0) {
+                        break;
+                    }
+                }
+                p_acc.resize(result.size());
+            } else {
+                for (int32_t i = 0; i < n_own; ++i) {
+                    result.push_back(row(i)[0].id);
+                }
+            }
+
+            if (!draw && result.size() < (size_t) params.n_min) {
                 result.clear();
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
+            }
+
+            if (pick) {
+                picker.update(n_rows, p_acc, (ggml_time_us() - t_start)/1000.0);
+                if (n_ext > 0) {
+                    picker.n_draft = n_ext;
+                    picker.copied  = true;
+                }
             }
         }
     }
@@ -3075,7 +3855,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
-                n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                n_max = std::max(n_max, std::max(spec->n_max_copy(), spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);

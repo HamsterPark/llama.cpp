@@ -420,6 +420,15 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // longest draft that is copied from the context, next to the blocks of DSpark (env LLAMA_SPEC_COPY, 0 = off)
+    static int32_t n_max_copy() {
+        static const int32_t n = [] {
+            const char * env = getenv("LLAMA_SPEC_COPY");
+            return env ? std::max(0, atoi(env)) : 0;
+        }();
+        return n;
+    }
+
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
@@ -430,7 +439,7 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        return needs_rs_seq ? std::max(draft.n_max, n_max_copy()) : 0u;
     }
 };
 

@@ -3,6 +3,7 @@
 #include "common.h"
 #include "fit.h"
 #include "log.h"
+#include "logits-draw.h"
 #include "reasoning-budget.h"
 
 #include "ggml.h"
@@ -125,6 +126,34 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // the chain is only top-k, top-p, min-p and a temperature (or it takes the likeliest token): the row of logits is used directly
+    struct row_params {
+        bool    on    = false;
+        int32_t top_k = 0;
+        float   top_p = 1.0f;
+        float   min_p = 0.0f;
+        float   temp  = 1.0f;
+    };
+    row_params    row_par;
+    logits_draw   row;
+    // the last token was taken from this row, the candidates are not filled
+    llama_context * row_ctx = nullptr;
+    int             row_idx = 0;
+    llama_token     row_id  = LLAMA_TOKEN_NULL;
+
+    // false: the candidates have to be filled and go through the chain
+    bool load_row(struct llama_context * ctx, int idx) {
+        if (!row_par.on || (rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING)) {
+            return false;
+        }
+        if (llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL || llama_get_sampled_probs_ith(ctx, idx) || llama_get_sampled_logits_ith(ctx, idx)) {
+            return false; // sampled by the backend
+        }
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        return logits && row.init(logits, n_vocab, row_par.temp, row_par.top_k, row_par.top_p, row_par.min_p);
+    }
+
     void reset() {
         prev.clear();
 
@@ -132,6 +161,8 @@ struct common_sampler {
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
+        row_ctx = nullptr;
+
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -186,6 +217,98 @@ std::string common_params_sampling::print() const {
             mirostat, mirostat_eta, mirostat_tau, adaptive_target, adaptive_decay);
 
     return std::string(result);
+}
+
+static common_sampler::row_params common_sampler_row_params(const common_params_sampling & params, bool has_bias) {
+    common_sampler::row_params res;
+
+    // 1: on, 2: for tests, on if the file LLAMA_SPEC_AUTO_FILE has an 'r'
+    const char * env = getenv("LLAMA_SAMPLE_ROWS");
+    int use = env ? atoi(env) : 0;
+    if (use == 2) {
+        const char * file = getenv("LLAMA_SPEC_AUTO_FILE");
+        FILE * f = file ? fopen(file, "r") : nullptr;
+        use = 0;
+        for (int c; f && (c = fgetc(f)) != EOF; ) {
+            use |= c == 'r';
+        }
+        if (f) {
+            fclose(f);
+        }
+    }
+    if (use == 0 || has_bias || params.mirostat != 0 || params.backend_sampling || params.min_keep > 1 || params.dynatemp_range > 0.0f) {
+        return res;
+    }
+
+    int stage = 0; // the order has to be top-k, top-p, min-p, temperature
+    for (const auto & cnstr : params.samplers) {
+        switch (cnstr) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (params.penalty_last_n > 0 && (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
+                    return res;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (params.dry_multiplier != 0.0f) {
+                    return res;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (params.top_n_sigma > 0.0f) {
+                    return res;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (params.typ_p < 1.0f) {
+                    return res;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (params.xtc_probability > 0.0f && params.xtc_threshold <= 0.5f) {
+                    return res;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                if (params.top_k > 0) {
+                    if (stage > 0 || params.top_k > 1000) {
+                        return res;
+                    }
+                    res.top_k = params.top_k;
+                    stage = 1;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+                if (params.top_p < 1.0f) {
+                    if (stage > 1 || params.top_p <= 0.0f) {
+                        return res;
+                    }
+                    res.top_p = params.top_p;
+                    stage = 2;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_MIN_P:
+                if (params.min_p > 0.0f) {
+                    if (stage > 2 || params.min_p > 1.0f) {
+                        return res;
+                    }
+                    res.min_p = params.min_p;
+                    stage = 3;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                if (stage > 3) {
+                    return res;
+                }
+                res.temp = params.temp;
+                stage = 4;
+                break;
+            default:
+                return res;
+        }
+    }
+    res.on = stage == 4 && std::isfinite(res.temp);
+
+    return res;
 }
 
 struct common_sampler * common_sampler_init(
@@ -335,6 +458,7 @@ struct common_sampler * common_sampler_init(
     }
 
     // logit bias: user biases + model suppress tokens (-INFINITY)
+    bool has_bias = false;
     {
         std::vector<llama_logit_bias> merged = params.logit_bias;
 
@@ -343,6 +467,8 @@ struct common_sampler * common_sampler_init(
         for (int32_t i = 0; i < n_suppress; ++i) {
             merged.push_back({ suppress[i], -INFINITY });
         }
+
+        has_bias = !merged.empty();
 
         if (!merged.empty()) {
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
@@ -449,6 +575,8 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .row_par = */ common_sampler_row_params(params, has_bias),
+        /* .row     = */ {},
     };
 
     return result;
@@ -464,6 +592,16 @@ void common_sampler_free(struct common_sampler * gsmpl) {
     llama_sampler_free(gsmpl->chain);
 
     delete gsmpl;
+}
+
+// does the grammar allow this token next
+static bool grammar_accepts(struct common_sampler * gsmpl, llama_token id) {
+    llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
+    llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+
+    llama_sampler_apply(gsmpl->grmr, &single_token_data_array);
+
+    return single_token_data.logit != -INFINITY;
 }
 
 static bool grammar_should_apply(struct common_sampler * gsmpl) {
@@ -515,6 +653,10 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     gsmpl->prev.push_back(token);
 }
 
+bool common_sampler_uses_rows(const struct common_sampler * gsmpl) {
+    return gsmpl && gsmpl->row_par.on;
+}
+
 void common_sampler_reset(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;
@@ -533,6 +675,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .row_par = */ gsmpl->row_par,
+        /* .row     = */ {},
     };
 }
 
@@ -554,6 +698,8 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
+    dst->row_par    = src->row_par;
+    dst->row_ctx    = nullptr;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -623,6 +769,22 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    if (!(grammar_first && grammar_should_apply(gsmpl)) && gsmpl->load_row(ctx, idx)) {
+        id = gsmpl->row_par.temp <= 0.0f ? gsmpl->row.i_max : gsmpl->row.draw(std::uniform_real_distribution<double>(0.0, 1.0)(gsmpl->rng));
+
+        if (id != LLAMA_TOKEN_NULL) {
+            if (grammar_should_apply(gsmpl) && !grammar_accepts(gsmpl, id)) {
+                // again, from the tokens that the grammar allows
+                return common_sampler_sample(gsmpl, ctx, idx, true);
+            }
+            gsmpl->row_ctx = ctx;
+            gsmpl->row_idx = idx;
+            gsmpl->row_id  = id;
+
+            return id;
+        }
+    }
 
     gsmpl->set_logits(ctx, idx);
 
@@ -755,12 +917,45 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
     std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
 
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    llama_synchronize(ctx);
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
+        // without a grammar first: a token that follows the distribution of the target, then the grammar only has to check this one
+        if (gsmpl->row_par.temp > 0.0f && !(grammar_first && grammar_should_apply(gsmpl)) && gsmpl->load_row(ctx, idxs[i])) {
+            const auto & q = draft_q[i];
+
+            const double q_x = prob_of(q.data(), q.size(), draft[i]);
+            const double p_x = gsmpl->row.p(draft[i]);
+
+            llama_token id = draft[i];
+            if (!(q_x > 0.0 && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x))) {
+                id = gsmpl->row.draw(std::uniform_real_distribution<double>(0.0, 1.0)(gsmpl->rng), q);
+            }
+
+            bool stop = id != draft[i];
+            if (id == LLAMA_TOKEN_NULL || (grammar_should_apply(gsmpl) && !grammar_accepts(gsmpl, id))) {
+                // again, from the tokens that the grammar allows
+                id   = common_sampler_sample(gsmpl, ctx, idxs[i], id != LLAMA_TOKEN_NULL);
+                stop = true;
+            }
+
+            common_sampler_accept(gsmpl, id, true);
+            result.push_back(id);
+
+            // nothing after the end of the text, it would stay in the context
+            if (stop || (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size())) {
+                return result;
+            }
+            continue;
+        }
+
         // leaves the target distribution in the candidate array
         const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
 
-        const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+        const auto * cur_p = common_sampler_get_candidates(gsmpl, false);
         const auto & q     = draft_q[i];
 
         const bool masked = !grammar_first && grammar_should_apply(gsmpl);
@@ -776,14 +971,14 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         };
 
         // masking drops probability mass, so rescale what is left or the residual is over-weighted
-        float p_sum = 0.0f;
+        double p_sum = 0.0;
         if (masked) {
             for (size_t k = 0; k < cur_p->size; ++k) {
                 p_sum += p_raw(k);
             }
         }
 
-        const float p_norm = masked && p_sum > 0.0f ? 1.0f/p_sum : 1.0f;
+        const float p_norm = masked && p_sum > 0.0 ? (float) (1.0/p_sum) : 1.0f;
 
         auto p_of = [&](size_t k) {
             return p_raw(k)*p_norm;
@@ -803,12 +998,16 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
             common_sampler_accept(gsmpl, draft[i], true);
             result.push_back(draft[i]);
+            if (llama_vocab_is_eog(vocab, draft[i]) && i + 1 < draft.size()) {
+                return result;
+            }
             continue;
         }
 
         // rejected: tokens outside q's support keep all of p
+        // note: the candidates are not sorted, a float sum would lose the many small ones and then end at the last token of the vocabulary
         residual.clear();
-        float sum = 0.0f;
+        double sum = 0.0;
         for (size_t k = 0; k < cur_p->size; ++k) {
             const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
             if (r > 0.0f) {
@@ -818,12 +1017,12 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         }
 
         llama_token id = id_tgt;
-        if (sum > 0.0f) {
-            float u = uni(gsmpl->rng) * sum;
+        if (sum > 0.0) {
+            double u = uni(gsmpl->rng) * sum;
             id = residual.back().id;
             for (const auto & e : residual) {
                 u -= e.p;
-                if (u <= 0.0f) {
+                if (u <= 0.0) {
                     id = e.id;
                     break;
                 }
@@ -874,6 +1073,18 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
     const auto tm = gsmpl->tm();
 
     auto * res = &gsmpl->cur_p;
+
+    if (gsmpl->row_ctx) {
+        // the token was taken from the row of logits directly, so fill them now
+        gsmpl->set_logits(gsmpl->row_ctx, gsmpl->row_idx);
+        llama_sampler_apply(gsmpl->chain, res);
+        for (size_t i = 0; i < res->size; ++i) {
+            if (res->data[i].id == gsmpl->row_id) {
+                res->selected = i;
+                break;
+            }
+        }
+    }
 
     if (do_sort && !res->sorted) {
         // remember the selected token before sorting
