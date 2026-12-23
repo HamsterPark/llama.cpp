@@ -1763,15 +1763,22 @@ struct dspark_block_picker {
     struct line {
         double w = 0.0, x = 0.0, y = 0.0, xx = 0.0, xy = 0.0;
         double slope = 0.0; // of the last time when x varied
+        double lo    = 0.0; // a recent low of y. A line far below it is wrong, and the limit in add() would keep it there for hundreds of steps
 
         double at(double xi) const {
-            return std::max(1e-3, (y + slope*(xi*w - x))/w);
+            return std::max(std::max(1e-3, 0.5*lo), (y + slope*(xi*w - x))/w);
         }
 
-        void add(double xi, double yi) {
+        // ref: the expected time, limits the first samples (0 = no limit)
+        void add(double xi, double yi, double ref = 0.0) {
             if (w > 4.0) {
-                yi = std::min(yi, 1.5*at(xi)); // a graph was built, or the machine was busy
+                ref = at(xi);
             }
+            if (ref > 0.0) {
+                yi = std::min(yi, 1.5*ref); // a graph was built, or the machine was busy
+            }
+            lo = w == 0.0 || yi < lo ? yi : lo + 0.01*(yi - lo);
+
             const double keep = 0.98;
             w = keep*w + 1.0; x = keep*x + xi; y = keep*y + yi; xx = keep*xx + xi*xi; xy = keep*xy + xi*yi;
 
@@ -1826,6 +1833,13 @@ struct dspark_block_picker {
     int32_t n_skip = 0; // steps since the last full block
     int32_t n_wait = 8; // full block after so many steps
 
+    // the first step with a new draft length and the first block of a new size build graphs, their times are not used
+    std::vector<bool> len_seen;
+    std::vector<bool> blk_seen;
+    bool              blk_new = false; // the block of the last step was the first one of its size
+
+    int32_t n_log = 0; // number of steps that are still written to the log
+
     std::vector<size_t> hist;
 
     void init(int32_t n) {
@@ -1834,6 +1848,21 @@ struct dspark_block_picker {
         reach.assign(n, 0.5);
         seen .assign(n, 0);
         hist .assign(n + 1, 0);
+
+        len_seen.assign(64, false);
+        blk_seen.assign(n + 1, false);
+
+        const char * env = getenv("LLAMA_SPEC_AUTO_STEPS");
+        n_log = env ? atoi(env) : 0;
+    }
+
+    // true for the first call with this i
+    static bool is_new(std::vector<bool> & v, int32_t i) {
+        if (i < 0 || i >= (int32_t) v.size() || v[i]) {
+            return false;
+        }
+        v[i] = true;
+        return true;
     }
 
     void begin() {
@@ -1860,13 +1889,19 @@ struct dspark_block_picker {
     int32_t pick(llama_pos pos, int64_t t_now, const context_copier * copy, int32_t n_left, int32_t & n_copy) {
         n_copy = 0;
         if (pos0 >= 0 && pos > pos0 && pos <= pos0 + 1 + n_draft) {
-            const double dt = (t_now - t_start)/1000.0 - t_dft;
-            if (dt > 0.0) {
+            const double dt   = (t_now - t_start)/1000.0 - t_dft;
+            const bool   skip = is_new(len_seen, n_draft) || blk_new;
+            if (n_log > 0) {
+                n_log--;
+                LOG_INF("%s: step with %d draft tokens%s: draft %.1f ms, rest %.1f ms%s\n", "dspark_block_picker",
+                        n_draft, copied ? " (copy)" : "", t_dft, dt, skip ? ", not used" : "");
+            }
+            if (dt > 0.0 && !skip) {
                 if (n_draft > n_max) {
                     if (t_long.w == 0.0) {
                         t_long.slope = t_rest.slope;
                     }
-                    t_long.add(n_draft, dt);
+                    t_long.add(n_draft, dt, t_rest.at(n_draft)); // long drafts are rare: one bad sample would end them for good
                 } else {
                     t_rest.add(n_draft, dt);
                 }
@@ -1886,12 +1921,13 @@ struct dspark_block_picker {
         n_draft = 0;
         t_dft   = 0.0;
         n_expct = 0.0;
+        blk_new = false;
 
         prev_copied = copied;
         copied      = false;
 
         int32_t res = 0;
-        if (n_warm < 2*n_max) {
+        if (n_warm < 2*n_max || (n_warm < 6*n_max && std::min(t_rest.w, t_draft.w) < 4.0)) {
             res = n_max - (2*n_warm) % n_max; // 5 3 1 4 2
             n_warm++;
         } else if (sum_ms <= 0.0) {
@@ -1981,7 +2017,10 @@ struct dspark_block_picker {
         n_draft = (int32_t) p_acc.size();
         t_dft   = ms;
         n_expct = 0.0;
-        t_draft.add((double) n, ms);
+        blk_new = is_new(blk_seen, n);
+        if (!blk_new) {
+            t_draft.add((double) n, ms);
+        }
 
         for (size_t k = 0; k < (size_t) n; ++k) {
             const bool   in = k < p_acc.size();
